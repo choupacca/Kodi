@@ -22,7 +22,16 @@
 
 - [tvos-soap4.me](https://github.com/a-ignatov-parc/tvos-soap4.me/blob/9e870b0b08a643a324ed7cdc13da415871ca4516/src/request/soap.js#L499-L549) использует отдельный Popular, описание фильма и методы изменения состояния на `api.soap4uand.me`. [Избранное](https://github.com/a-ignatov-parc/tvos-soap4.me/blob/9e870b0b08a643a324ed7cdc13da415871ca4516/src/routes/movies.js#L36-L80) фильтруется локально. [Плеер](https://github.com/a-ignatov-parc/tvos-soap4.me/blob/9e870b0b08a643a324ed7cdc13da415871ca4516/src/routes/movie.js#L530-L580) сохраняет позицию при паузе или завершении для ещё не отмеченного фильма. [При входе](https://github.com/a-ignatov-parc/tvos-soap4.me/blob/9e870b0b08a643a324ed7cdc13da415871ca4516/src/request/soap.js#L152-L164) клиент отдельно обрабатывает 403.
 - [soap4me-proxy](https://github.com/eschava/soap4me-proxy/blob/dadcffc8199b138dd7aa30f088c5b0775c364a2a/service.py#L473-L542) использует тот же хост v2, что Kodi, проверку `loged`, список подписок и эпизоды. Реализация относится к сериалам.
-- [Soap4Samsung](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/docs/API.md) описывает на `api.soap4youand.me` использование cookie вместе с токеном, варианты `logged` и `loged`, а также поля карточек фильмов. [Постраничная загрузка новинок](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/app/api.js#L596-L629) работает с HTML сайта. Для запуска фильма этот клиент также обращается к сайту.
+
+### Что известно из Soap4Samsung
+
+[Описание API клиента 1.1.0](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/docs/API.md) и [сверка с сайтом от 16 декабря 2026 года](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/docs/SERVICE.md) относятся к зеркалу `api.soap4youand.me` и сайту `soap4youand.me`. Ниже приведены наблюдения авторов клиента. Их применимость к хосту Kodi требует отдельного подтверждения.
+
+- **Сессия и профили.** Клиент использует токен и cookie, принимает `logged` и `loged`. В [семейном режиме](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/docs/API.md#L56-L103) GET `/family/` возвращает `family` и `selected`. Выбор меняют POST `/family/set/{fid}/` и `/family/unset`. Сайт и API имеют независимые сессии. Kodi сейчас разделяет данные только по логину.
+- **Каталог.** [Поиск, фильтрация и сортировка](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/docs/API.md#L137-L199) используют уже полученные карточки. Доступны названия, год, рейтинги, страны и признак `4k`. Для сериалов используются `genres`, для фильмов — `interests[].name` и `franchise`. Числа могут приходить строками. При [сверке статусов](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/docs/SERVICE.md#L24-L36) в раздел законченных сериалов попали значения `status` 1 и 2. Их различие неизвестно. Личный просмотр учитывается отдельно.
+- **Сайт и API.** [Постраничная загрузка новинок](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/app/api.js#L596-L629) разбирает HTML. Состав Popular на сайте и в API при сверке различался. Для запуска фильма Soap4Samsung также обращается к сайту. В Kodi сохраняются существующие методы API.
+- **Продолжение просмотра.** Авторы [наблюдали 404 для GET `/episodes/continue/`](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/docs/SERVICE.md#L44-L55) после более раннего успешного ответа. Их клиент строит раздел из локальной истории. Kodi при 404 возвращает пустой список.
+- **Передача позиции.** В Soap4Samsung [экспериментальная отправка](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/docs/API.md#L444-L472) выключена по умолчанию и касается только серий. [Клиент](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/app/main.js#L249-L273) сначала сохраняет прогресс локально, ограничивает периодическую отправку одной в минуту и пропускает повторы одной секунды. [Метод savets](https://github.com/xmatic-squad/soap4samsung/blob/0421e3e60523040cfa05558fc09804ea48a14e51/app/api.js#L441-L447) передаёт `eid` и `time`, ожидает `ok=1`. При ошибке локальная позиция остаётся. Минутный интервал выбран клиентом, серверная квота неизвестна.
 
 ## Политика Kodi при отказах
 
@@ -31,12 +40,13 @@
 | Контекст | Действие |
 | --- | --- |
 | 401 при рабочем запросе | Клиент забывает токен и удаляет соответствующую сессию. Монитор продолжает сохранять позицию локально. Он не выполняет вход и не повторяет POST. |
-| 403 при рабочем запросе | Операция отклонена. Сессия сохраняется для других действий. |
+| 403 при сохранении позиции | До конца текущего запуска Kodi-плагина больше нет POST на тот же адрес `savets`. Позиция продолжает сохраняться локально. Другие фильмы, серии и действия доступны. |
+| 403 при другой рабочей операции | Операция отклонена. Сессия сохраняется для других действий. |
 | 401 или 403 на `/auth/check/`, либо явный нулевой статус | При инициализации плагина допустима одна попытка входа. |
 | 401, 403 или ответ без подтверждения входа на `/auth/` | Следующая попытка для того же логина разрешена через 60 секунд. Пауза действует и после исправления пароля. Сохраняется только время следующей попытки. |
 | 429 или временная ошибка | Применяется отдельная пауза для сетевых запросов с учётом Retry-After. Сроки и резервный кэш описаны в [отчёте](api-cache.md). |
 
-Основания для обработки HTTP — [401 и 403](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2), [429](https://www.rfc-editor.org/rfc/rfc6585#section-4) и [Retry-After](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3).
+Основания для обработки HTTP — [401](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2), [403](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.4), [429](https://www.rfc-editor.org/rfc/rfc6585#section-4) и [Retry-After](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3).
 
 ## Что остаётся неподтверждённым
 

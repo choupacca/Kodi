@@ -496,6 +496,25 @@ class AddonTests(unittest.TestCase):
         self.assertEqual(self.paths(), ['/v2/family/', '/v2/auth/', '/v2/family/',
                                         '/v2/movies/', '/v2/auth/check/'])
 
+    def test_family_new_login_invalidates_old_player_even_with_same_token_and_fid(self):
+        self.responses.extend([family(7), LOGIN, family(7)])
+        self.api.family.bind()
+        scope = self.api.family.state['scope']
+        self.cache.rm('session')
+        again = addon.SoapApi()
+        again.family.bind()
+        self.assertNotEqual(again.family.state['scope'], scope)
+        self.assertFalse(self.api.save_movie_position(42, 84))
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/auth/', '/v2/family/'])
+
+    def test_family_player_uses_refreshed_profile_list_before_writing(self):
+        self.responses.extend([{'family': [], 'selected': None}, family(None), family(7)])
+        self.api.family.bind()
+        again = addon.SoapApi()
+        again.family.bind(refresh=True)
+        self.assertFalse(self.api.save_movie_position(42, 85))
+        self.assertEqual(self.paths(), ['/v2/family/'] * 3)
+
     def test_family_rechecks_after_session_replacement(self):
         self.responses.extend([family(7), dict(LOGIN, token='replacement'), family(None)])
         self.api.family.bind()

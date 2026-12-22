@@ -484,6 +484,7 @@ class SoapHttpClient:
         self.account = self.cache = SoapCache(login)
         self.family = None
         self.token = None
+        self.generation = ''
         self.cookies = http.cookiejar.MozillaCookieJar(self.account.filename('cookies'))
         self.offline = False
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookies))
@@ -716,6 +717,7 @@ class SoapAuth:
         except (OSError, ValueError):
             pass
         self.client.token = session['token']
+        self.client.generation = session.get('generation', '')
         if session['check'] > now:
             return True
 
@@ -761,12 +763,12 @@ class SoapAuth:
             self.cache.set('login_retry_until', time.time() + self.LOGIN_COOLDOWN)
             return False
         self.cache.rm('login_retry_until')
-        # A new login can reset the selected profile even if the token is reused.
-        if self.cache.get('family'):
-            self.cache.set('family_pending', True)
+        # A new login can replace the cookie session even if the token is reused.
+        self.client.generation = uuid.uuid4().hex
         self.client.token = data['token']
         now = time.time()
-        self.cache.set('session', dict(token=self.client.token, till=int(data.get('till') or 0),
+        self.cache.set('session', dict(token=self.client.token, generation=self.client.generation,
+                                       till=int(data.get('till') or 0),
                                        valid=now + 7 * 86400, check=now + 600))
         return True
 
@@ -1283,15 +1285,17 @@ class Family:
         session = self.account.get('session')
         if (not isinstance(session, dict) or not self.client.token
                 or self.client.token != session.get('token')
+                or self.client.generation != session.get('generation', '')
                 or self.client.login != __addon__.getSetting('username')):
             raise ProfileError('Session changed')
-        return hashlib.sha256(self.client.token.encode()).hexdigest()
+        return self.client.generation or hashlib.sha256(self.client.token.encode()).hexdigest()
 
     def check_scope(self):
         state = self.account.get('family')
         if (not isinstance(state, dict) or self.account.get('family_pending')
                 or state.get('session') != self._session() or state.get('scope') != self.state['scope']):
             raise ProfileError('Profile changed')
+        return state
 
     def _pending(self):
         # A lost POST response is ambiguous. Other invocations must recheck before use.
@@ -1351,11 +1355,11 @@ class Family:
     def request(self, url, params):
         # Serialize the check and operation with profile switches in other Kodi instances.
         with self.account.lock():
-            self.check_scope()
+            state = self.check_scope()
             # A fresh bind already checked the first read. Always verify family writes.
-            if self.state['names'] and (params is not None or not self.just_checked):
+            if state['names'] and (params is not None or not self.just_checked):
                 self._pending()
-                self._fetch(self.state, expected=self.state['fid'])
+                self._fetch(state, expected=state['fid'])
             self.just_checked = False
             return self.client._request(url, params)
 

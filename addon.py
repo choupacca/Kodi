@@ -1278,6 +1278,8 @@ def parse_family(data):
         if name:
             with suppress(ProfileError):
                 names.setdefault(profile_id(item.get('fid')), name)
+    if data['family'] and not names:
+        raise ProfileError('Unrecognized profile list')
     selected = data['selected']
     if selected is None:
         return names, '0'
@@ -1311,39 +1313,53 @@ class Family:
 
     def check_scope(self):
         state = self.account.get('family')
-        if (not isinstance(state, dict) or self.account.get('family_pending')
+        pending = self.account.get('family_pending')
+        if (not isinstance(state, dict) or (pending and not (pending == 'check' and self.client.offline))
+                or (state.get('ordinary') and __addon__.getSetting('family_profiles') == 'true')
                 or state.get('session') != self._session() or state.get('scope') != self.state['scope']):
             raise ProfileError('Profile changed')
         return state
 
-    def _pending(self):
-        # A lost POST response is ambiguous. Other invocations must recheck before use.
-        self.account.set('family_pending', True)
-        if self.account.get('family_pending') is not True:
+    def _pending(self, reason='unknown'):
+        # Only 'check' allows cached reads. Older True markers may be lost switches.
+        self.account.set('family_pending', reason)
+        if self.account.get('family_pending') != reason:
             raise ProfileError('Cannot protect profile change')
 
     def _fetch(self, previous, expected=None):
+        if previous.get('supported') and not self.account.get('family_pending'):
+            self._pending('check')
         try:
             data = self.client._request(self.URL)
+        except TemporaryError:
+            raise
         except SoapException as err:
-            if err.code not in (404, 405) or previous.get('supported') or expected is not None:
+            if (err.code not in (404, 405) or previous.get('supported') or expected is not None
+                    or self.account.get('family_pending')):
                 raise ProfileError('Profile check failed') from None
             names, fid, supported = {}, '0', False
         else:
             names, fid = parse_family(data)
             supported = True
         if expected is not None and fid != expected:
+            self._pending()
             raise ProfileError('Profile not confirmed')
+        return self._store(previous, names, fid, supported)
+
+    def _store(self, previous, names, fid, supported, ordinary=False):
         session = self._session()
         same = (previous.get('session') == session and previous.get('fid') == fid
-                and previous.get('supported') == supported)
-        state = dict(names=names, fid=fid, supported=supported, checked=time.time(),
+                and previous.get('supported') == supported and previous.get('ordinary', False) == ordinary)
+        state = dict(names=names, fid=fid, supported=supported, ordinary=ordinary, checked=time.time(),
                      session=session, scope=previous['scope'] if same else uuid.uuid4().hex)
         self.account.set('family', state)
         if self.account.get('family') != state:
             raise ProfileError('Profile state not saved')
         self.account.rm('family_pending')
         return state
+
+    def _expired(self, state):
+        return state['supported'] and not 0 <= time.time() - state['checked'] < self.TTL
 
     def bind(self, refresh=False):
         with self.account.lock():
@@ -1356,33 +1372,49 @@ class Family:
                     or not isinstance(state.get('fid'), str) or not re.fullmatch(r'[0-9]{1,18}', state['fid'])
                     or state['fid'] not in ('0', *state['names'])):
                 state = {}
-            # An offline auth check can still use an already confirmed, non-family cache.
-            expired = state and state['supported'] and not 0 <= time.time() - state['checked'] < self.TTL
-            if (refresh or state.get('session') != session or self.account.get('family_pending')
-                    or (expired and (state['names'] or not self.client.offline))):
-                self._pending()
-                state = self._fetch(state)
-                self.just_checked = True
+            pending = self.account.get('family_pending')
+            same_session = state.get('session') == session
+            # Opt out of discovery only. Never bypass known profiles or a pending switch.
+            if __addon__.getSetting('family_profiles') != 'true' and not state.get('names') and not pending:
+                if refresh:
+                    raise ProfileError('Family profiles disabled')
+                if not same_session or not state.get('ordinary'):
+                    state = self._store(state, {}, '0', False, ordinary=True)
+            elif refresh or not same_session or pending or state.get('ordinary') or self._expired(state):
+                try:
+                    state = self._fetch(state)
+                    self.just_checked = True
+                except TemporaryError:
+                    if (refresh or not same_session or not state.get('supported')
+                            or (pending and pending != 'check')):
+                        raise ProfileError('Profile check unavailable') from None
+                    # Preserve the last confirmation and its timestamp for local reads only.
+                    self.client.offline = True
             self._activate(state)
 
     def _activate(self, state):
         self.state = state
-        fid = state['fid'] if state['supported'] else 'unsupported'
+        fid = state['fid']
+        if not state['supported']:
+            fid = 'ordinary' if state.get('ordinary') else 'unsupported'
         self.client.cache = SoapCache(self.client.login, fid)
         self.client.family = self
 
     def request(self, url, params):
         # Serialize the check and operation with profile switches in other Kodi instances.
+        if self.client.offline:
+            raise TemporaryError()
         with self.account.lock():
             state = self.check_scope()
             # A fresh bind already checked the first read. Always verify family writes.
-            if state['names'] and (params is not None or not self.just_checked):
-                self._pending()
+            if self._expired(state) or (state['names'] and (params is not None or not self.just_checked)):
                 self._fetch(state, expected=state['fid'])
             self.just_checked = False
             return self.client._request(url, params)
 
     def switch(self, fid):
+        if self.client.offline:
+            raise ProfileError('Profile check unavailable')
         if fid == self.state['fid']:
             return
         if fid != '0' and fid not in self.state['names']:

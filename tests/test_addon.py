@@ -62,7 +62,7 @@ class AddonTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.now = 1000000
-        self.credentials = {'username': 'Alice', 'password': 'private-password'}
+        self.credentials = {'username': 'Alice', 'password': 'private-password', 'family_profiles': 'true'}
         settings.getSetting.side_effect = lambda name: self.credentials.get(name, '')
         addon.xbmc.reset_mock()
         addon.xbmcplugin.reset_mock()
@@ -462,25 +462,176 @@ class AddonTests(unittest.TestCase):
             self.assertTrue(again.process(parts)[1:])
         self.assertEqual(self.paths(), ['/v2/family/', '/v2/movies/'])
 
-    def test_kodi_entry_routes_catalog_editor_and_stale_script(self):
-        def open_folder(url):
-            addon.xbmcplugin.addDirectoryItem.reset_mock()
-            with patch.object(sys, 'argv', ['plugin://test/', '1', '?' + url.partition('?')[2]]):
-                addon.addon_main()
-            return [call.args[1] for call in addon.xbmcplugin.addDirectoryItem.call_args_list]
+    def open_folder(self, url=''):
+        addon.xbmcplugin.addDirectoryItem.reset_mock()
+        with patch.object(sys, 'argv', ['plugin://test/', '1', '?' + url.partition('?')[2]]):
+            addon.addon_main()
+        return [call.args[1] for call in addon.xbmcplugin.addDirectoryItem.call_args_list]
 
+    def movie_script(self, scope):
+        with patch.object(sys, 'argv', ['plugin://test/', 'movie_like', '42', scope]):
+            addon.addon_main()
+
+    MOVIES = '?page=MovieList&param=all&options=%7B%7D'
+    EMPTY = {'family': [], 'selected': None}
+
+    def test_entry_default_mode_never_calls_family(self):
+        option = ET.parse('resources/settings.xml').find(".//setting[@id='family_profiles']")
+        self.assertEqual(option.get('default'), 'false')
+        self.credentials['family_profiles'] = option.get('default')
+        self.cache.rm('session')
+        self.responses.extend([LOGIN, [MOVIE], OK, []])
+        root = self.open_folder()
+        self.assertTrue(root)
+        self.assertFalse(any('page=Family' in url for url in root))
+        self.assertEqual(len(self.open_folder(self.MOVIES)), 2)
+        ordinary = self.cache.get('family')
+        self.movie_script(ordinary['scope'])
+        self.assertEqual(len(self.open_folder(self.MOVIES.replace('all', 'favorite'))), 2)
+        self.open_folder('?page=All')
+        self.assertEqual(self.paths(), ['/v2/auth/', '/v2/movies/', '/v2/movies/like/42/', '/v2/soap/'])
+        self.credentials['family_profiles'] = 'true'
+        self.responses.extend([self.EMPTY, [MOVIE]])
+        self.assertEqual(len(self.open_folder(self.MOVIES)), 2)
+        self.assertNotEqual(self.cache.get('family')['scope'], ordinary['scope'])
+        self.assertEqual(len(self.open_folder(self.MOVIES.replace('all', 'favorite'))), 1)
+        self.movie_script(ordinary['scope'])
+        self.assertEqual(self.paths()[4:], ['/v2/family/', '/v2/movies/'])
+
+    def test_entry_incompatible_family_does_not_prevent_explicit_opt_out(self):
+        for i, invalid in enumerate((response({}, 403), b'not JSON', {'family': []},
+                                     {'family': [{}], 'selected': None}, TimeoutError())):
+            with self.subTest(case=i):
+                self.credentials.update(username='ordinary' + str(i), family_profiles='true')
+                self.requests.clear()
+                self.responses.extend([LOGIN, invalid, [MOVIE]])
+                self.assertEqual(self.open_folder(self.MOVIES), [])
+                self.assertIsNone(addon.SoapCache(self.credentials['username']).get('family'))
+                self.credentials['family_profiles'] = 'false'
+                self.now += 16
+                self.assertEqual(len(self.open_folder(self.MOVIES)), 2)
+                self.assertEqual(self.paths(), ['/v2/auth/', '/v2/family/', '/v2/movies/'])
+
+    def test_entry_enabling_profiles_stops_ordinary_player_before_discovery(self):
+        self.credentials['family_profiles'] = 'false'
+        self.responses.append(dict(MOVIE, stream_url='https://example.invalid/movie'))
+        with patch.object(addon.SoapVideo, 'play', autospec=True) as play:
+            self.open_folder('?page=PlayMovie&mid=42')
+        video = play.call_args.args[0]
+        self.credentials['family_profiles'] = 'true'
+        video.save(123)
+        self.assertEqual(video.get_pos(), 123)
+        self.responses.append(family(7))
+        self.assertTrue(self.open_folder())
+        self.assertFalse(video.cb_watched())
+        self.assertIsNone(addon.SoapCache('Alice', '7').get('pos_movie_42'))
+        self.assertEqual(self.paths(), ['/v2/movies/description/42/', '/v2/family/'])
+
+    def test_entry_setting_cannot_bypass_known_family(self):
+        self.responses.extend([family(7), [MOVIE], {'logged': 1}, response({}, 403)])
+        self.assertEqual(len(self.open_folder(self.MOVIES)), 2)
+        previous = self.cache.get('family')
+        self.credentials['family_profiles'] = 'false'
+        self.now += 601
+        self.assertEqual(self.open_folder(self.MOVIES), [])
+        self.assertEqual(self.cache.get('family'), previous)
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/movies/', '/v2/auth/check/', '/v2/family/'])
+
+    def test_entry_timeout_after_auth_keeps_cache_read_only_until_recovery(self):
+        self.responses.extend([self.EMPTY, [MOVIE], {'logged': 1}, TimeoutError()])
+        rows = self.open_folder(self.MOVIES)
+        self.assertEqual(len(rows), 2)
+        previous = self.cache.get('family')
+        self.now += 601
+        self.assertEqual(self.open_folder(self.MOVIES), rows)
+        self.assertEqual(self.cache.get('family'), previous)
+        self.movie_script(previous['scope'])
+        self.assertEqual(self.open_folder(self.MOVIES), rows)
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/movies/', '/v2/auth/check/', '/v2/family/'])
+        self.now += 16
+        self.responses.extend([self.EMPTY, OK])
+        self.movie_script(previous['scope'])
+        self.assertEqual(self.paths()[4:], ['/v2/family/', '/v2/movies/like/42/'])
+
+    def test_entry_named_profile_cache_survives_temporary_refresh_only_in_same_session(self):
+        self.responses.extend([family(7), [MOVIE], {'logged': 1}, response({}, 503)])
+        rows = self.open_folder(self.MOVIES)
+        self.assertEqual(len(rows), 2)
+        self.now += 601
+        self.assertEqual(self.open_folder(self.MOVIES), rows)
+        self.now += 16
+        self.cache.rm('session')
+        self.responses.extend([LOGIN, TimeoutError()])
+        self.assertEqual(self.open_folder(self.MOVIES), [])
+        self.assertEqual(self.paths()[-2:], ['/v2/auth/', '/v2/family/'])
+
+    def test_entry_pending_switch_disallows_cached_navigation_and_writes(self):
+        self.responses.extend([family(7), [MOVIE], family(7), TimeoutError()])
+        self.assertEqual(len(self.open_folder(self.MOVIES)), 2)
+        switch = next(url for url in self.open_folder() if 'page=Family' in url)
+        previous = self.cache.get('family')
+        with patch.object(Player, 'isPlaying', return_value=False, create=True), patch.object(
+                addon.xbmcgui.Dialog.return_value, 'select', return_value=2):
+            self.open_folder(switch)
+        self.credentials['family_profiles'] = 'false'
+        self.now += 16
+        self.responses.append(TimeoutError())
+        self.assertEqual(self.open_folder(self.MOVIES), [])
+        self.movie_script(previous['scope'])
+        self.assertEqual(self.cache.get('family'), previous)
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/movies/', '/v2/family/',
+                                        '/v2/family/set/8/', '/v2/family/'])
+        self.now += 16
+        self.responses.append(family(8))
+        self.movie_script(previous['scope'])
+        self.assertEqual(self.cache.get('family')['fid'], '8')
+        self.assertEqual(self.paths()[5:], ['/v2/family/'])
+
+    def test_entry_player_rechecks_empty_family_at_ttl_without_navigation(self):
+        self.responses.extend([self.EMPTY, dict(MOVIE, stream_url='https://example.invalid/movie'),
+                               OK, self.EMPTY, OK, OK, family(7)])
+        with patch.object(addon.SoapVideo, 'play', autospec=True) as play:
+            self.open_folder('?page=PlayMovie&mid=42')
+        video = play.call_args.args[0]
+        self.now += 599
+        video.save(599)
+        self.now += 1
+        video.save(600)
+        self.now += 120
+        video.save(720)
+        self.now += 481
+        video.save(1201)
+        self.assertEqual(video.get_pos(), 1201)
+        self.assertFalse(video.cb_watched())
+        save = '/v2/movies/savets/42/'
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/movies/description/42/', save,
+                                        '/v2/family/', save, save, '/v2/family/'])
+
+    def test_entry_player_timeout_on_empty_family_refresh_blocks_writes(self):
+        self.responses.extend([self.EMPTY, dict(MOVIE, stream_url='https://example.invalid/movie'),
+                               TimeoutError()])
+        with patch.object(addon.SoapVideo, 'play', autospec=True) as play:
+            self.open_folder('?page=PlayMovie&mid=42')
+        video = play.call_args.args[0]
+        self.now += 601
+        video.save(601)
+        self.assertEqual(video.get_pos(), 601)
+        self.assertFalse(video.cb_watched())
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/movies/description/42/', '/v2/family/'])
+
+    def test_kodi_entry_routes_catalog_editor_and_stale_script(self):
         self.responses.extend([family(7), family(7), [MOVIE], family(7), OK, family(7), OK, family(8)])
-        root = open_folder('')
+        root = self.open_folder('')
         scope = self.cache.get('family')['scope']
-        sections = open_folder(next(url for url in root if 'page=Movies' in url))
+        sections = self.open_folder(next(url for url in root if 'page=Movies' in url))
         all_movies = next(url for url in sections if 'param=all' in url)
-        editor, movie = open_folder(all_movies)
+        editor, movie = self.open_folder(all_movies)
         self.assertIn('scope=' + scope, movie)
         with patch.object(addon.catalog, 'edit', return_value={'query': 'Мир + 1'}):
-            open_folder(editor)
+            self.open_folder(editor)
         update = addon.xbmc.executebuiltin.call_args.args[0]
         self.assertTrue(update.startswith('Container.Update('))
-        filtered = open_folder(update[len('Container.Update('):-len(',replace)')])
+        filtered = self.open_folder(update[len('Container.Update('):-len(',replace)')])
         self.assertEqual(len(filtered), 1)
         self.assertIn('page=MovieOptions', filtered[0])
         self.assertEqual(self.paths(), ['/v2/family/', '/v2/family/', '/v2/movies/'])
@@ -489,12 +640,12 @@ class AddonTests(unittest.TestCase):
         self.assertEqual(self.paths()[-1], '/v2/movies/like/42/')
         with patch.object(Player, 'isPlaying', return_value=False, create=True), patch.object(
                 addon.xbmcgui.Dialog.return_value, 'select', return_value=2):
-            open_folder(next(url for url in root if 'page=Family' in url))
+            self.open_folder(next(url for url in root if 'page=Family' in url))
         self.assertEqual(self.cache.get('family')['fid'], '8')
         count = len(self.requests)
         with patch.object(sys, 'argv', ['plugin://test/', 'movie_watch', '42', scope]):
             addon.addon_main()
-        open_folder(movie)
+        self.open_folder(movie)
         self.assertEqual(len(self.requests), count)
         addon.xbmcplugin.setResolvedUrl.assert_called_once()
         self.assertFalse(addon.xbmcplugin.setResolvedUrl.call_args.args[1])
@@ -925,6 +1076,7 @@ class Resources(unittest.TestCase):
         names = set(re.findall(r'\bl\.(\w+)', Path('addon.py').read_text() + Path('resources/lib/catalog.py').read_text()))
         self.assertFalse(names - vars(addon.l).keys())
         ids = set(re.findall(r'loc_str\((\d+)\)', Path('resources/lib/localization.py').read_text()))
+        ids.add(ET.parse('resources/settings.xml').find(".//setting[@id='family_profiles']").get('label'))
         files = list(Path('resources/language').glob('*/strings.po'))
         self.assertEqual(len(files), 4)
         for path in files:

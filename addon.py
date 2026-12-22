@@ -107,7 +107,7 @@ def get_time(sec):
 class SoapPlayer(xbmc.Player):
 
     def __init__(self, *args, **kwargs):
-        super(SoapPlayer, self).__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs)
         self.is_start = False
         self.watched_time = False
         self.total_time = False
@@ -168,20 +168,20 @@ class SoapPlayer(xbmc.Player):
         if not self.movie_url or self.playing_movie():
             self.is_start = True
             self.play_callback(self)
-        return super(SoapPlayer, self).onPlayBackStarted()
+        return super().onPlayBackStarted()
 
     def onPlayBackEnded(self):
         """Will be called when xbmc stops playing a file."""
         self._finalize()
 
-        return super(SoapPlayer, self).onPlayBackEnded()
+        return super().onPlayBackEnded()
 
     def onPlayBackStopped(self):
         """Will be called when user stops xbmc playing a file."""
 
         self._finalize()
 
-        return super(SoapPlayer, self).onPlayBackStopped()
+        return super().onPlayBackStopped()
 
     def onPlayBackPaused(self):
         """Will be called when user pauses a playing file."""
@@ -191,15 +191,19 @@ class SoapPlayer(xbmc.Player):
             self.update_time()
         if self.watched_time and not self.finalized:
             self.stop_callback(self.watched_time)
-        return super(SoapPlayer, self).onPlayBackPaused()
+        return super().onPlayBackPaused()
 
     def onPlayBackResumed(self):
         """Will be called when user resumes a paused file."""
-        return super(SoapPlayer, self).onPlayBackResumed()
+        return super().onPlayBackResumed()
 
     def is_soap_play(self, url):
+        if not self.is_start:
+            return True
+        if not self.isPlaying() or url not in self.getPlayingFile():
+            return False
         self.update_time()
-        return not self.is_start or (self.isPlaying() and url in self.getPlayingFile())
+        return True
 
     def update_time(self):
         if self.movie_url:
@@ -253,7 +257,8 @@ class SoapVideo(object):
                 self.cache.rm(self.pos_key)
                 self.last_local = seconds
             return
-        if seconds == self.last_attempt and time.monotonic() - self.last_saved_at < self.LOCAL_INTERVAL:
+        if (seconds == self.last_attempt == self.last_local
+                and time.monotonic() - self.last_saved_at < self.LOCAL_INTERVAL):
             return
         self.cache.set(self.pos_key, seconds)
         self.last_attempt = self.last_local = seconds
@@ -378,7 +383,10 @@ class SoapVideo(object):
         else:
             p.play(self.url, self.li)
             xbmc.sleep(1000)
-            while p.is_soap_play(self.url) and not monitor.abortRequested():
+            deadline = time.monotonic() + 30
+            while not monitor.abortRequested() and p.is_soap_play(self.url):
+                if not p.is_start and time.monotonic() >= deadline:
+                    break
                 xbmc.sleep(1000)
 
 
@@ -440,12 +448,11 @@ class TemporaryError(SoapException):
 
 def retry_after(value):
     try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        try:
-            return max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
-        except (TypeError, ValueError, OverflowError, OSError):
-            return 60
+        if str(value).strip().isdigit():
+            return int(value)
+        return max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 60
 
 
 class SoapHttpClient:
@@ -475,7 +482,11 @@ class SoapHttpClient:
             req.add_unredirected_header('X-API-TOKEN', self.token)
 
         # Log only the API category, never arguments, headers, response data or exception text.
-        category = url.split('/')[1]
+        category = url.split('?', 1)[0].split('/')[1]
+        if category == 'movies':
+            operation = url.split('/')[2]
+            if operation in ('popular', 'like', 'watch', 'unwatch', 'savets', 'description'):
+                category += '/' + operation
         started = time.monotonic()
         size = 0
         result = 'failed'
@@ -520,9 +531,11 @@ class SoapHttpClient:
 
     def catalog(self, url, ttl, stale_ttl=0, episodes=False):
         movies = url.startswith('/movies/')
+
         def valid(data):
             if episodes:
-                return isinstance(data, dict) and isinstance(data.get('episodes'), list)
+                return (isinstance(data, dict) and data.get('ok') != 0
+                        and isinstance(data.get('episodes'), list))
             if not isinstance(data, list):
                 return False
             if movies and data:
@@ -681,9 +694,10 @@ class SoapAuth:
             if err.code in (401, 403):
                 return False
             raise SoapException('Session check failed') from None
-        if not isinstance(data, dict) or ('loged' not in data and 'logged' not in data):
+        logged = data.get('loged', data.get('logged')) if isinstance(data, dict) else None
+        if logged not in (0, 1):
             raise SoapException('Invalid session check')
-        if data.get('loged', data.get('logged')) != 1:
+        if not logged:
             return False
         session['check'] = now + 600
         self.cache.set('session', session)
@@ -1056,7 +1070,9 @@ def _movie_runtime_seconds(value):
     if isinstance(value, bool) or value is None:
         return 0
     if isinstance(value, (int, float)):
-        return max(0, int(value))
+        if str(value).strip().isdigit():
+            return int(value)
+        raise ValueError
     if not isinstance(value, str):
         return 0
 
@@ -1324,7 +1340,8 @@ class SoapApi(object):
     def play_movie(self, mid):
         try:
             data = self.client.request(self.MOVIE_DESCRIPTION_URL.format(mid=mid))
-            if not isinstance(data, dict) or not isinstance(data.get('stream_url'), str) or not data['stream_url']:
+            if (not isinstance(data, dict) or data.get('ok') == 0
+                    or not isinstance(data.get('stream_url'), str) or not data['stream_url']):
                 raise SoapException('stream_url is missing')
             try:
                 start_from = float(data.get('start_from') or 0)
@@ -1334,7 +1351,7 @@ class SoapApi(object):
             movie = SoapMovie(dict(data, id=mid))
             li = movie.playback_item()
             SoapVideo('movie_{0}'.format(mid), data['stream_url'], start_from, li,
-                      lambda: self.movie_action(mid, 'watch'),
+                      lambda: data.get('watched') in (1, '1') or self.movie_action(mid, 'watch'),
                       lambda pos: self.save_movie_position(mid, pos), self.client.cache, movie=True).play()
             return True
         except Exception as err:
@@ -1469,7 +1486,8 @@ class SoapApi(object):
             data['stream'],
             data['start_from'] or 0,
             li,
-            lambda: self.mark('episode', {'sid': ep_data['sid'], 'season': season, 'episode': epnum}, 'watch', refresh=True),
+            lambda: self.mark('episode', {'sid': ep_data['sid'], 'season': season, 'episode': epnum},
+                              'watch', refresh=True),
             lambda pos: self.save_position(ep_data['eid'], pos), self.client.cache
         )
         sv.play()
@@ -1518,6 +1536,8 @@ class SoapApi(object):
             return self.get_serials(parts.sid)
         elif parts.page == 'Episodes':
             all_episodes = self.get_all_episodes(parts.sid)
+            if not all_episodes.count_seasons():
+                return []
 
             if parts.season is None:
                 if self.config.list_unwatched_season and all_episodes.count_unwatched_seasons() >= 1:

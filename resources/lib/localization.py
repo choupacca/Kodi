@@ -45,6 +45,7 @@ error_cred = loc_str(32204)
 movie_catalog_error = loc_str(32205)
 movie_playback_error = loc_str(32206)
 movie_info_error = loc_str(32207)
+movie_monitor_timeout = loc_str(32208)
 
 done = loc_str(32211)
 

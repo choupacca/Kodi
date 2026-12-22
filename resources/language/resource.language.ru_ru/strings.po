@@ -52,6 +52,14 @@ msgctxt "#30017"
 msgid "Russian"
 msgstr "Русский"
 
+msgctxt "#30018"
+msgid "Maximum movie quality (HLS)"
+msgstr "Максимальное качество фильмов (HLS)"
+
+msgctxt "#30019"
+msgid "Auto (Kodi)"
+msgstr "Авто (Kodi)"
+
 msgctxt "#30020"
 msgid "Episode list"
 msgstr "Список видео"
@@ -79,6 +87,10 @@ msgstr "FullHD"
 msgctxt "#30026"
 msgid "4K"
 msgstr "4K"
+
+msgctxt "#30027"
+msgid "1080p"
+msgstr "1080p"
 
 msgctxt "#30031"
 msgid "Available translation"
@@ -267,6 +279,10 @@ msgstr "Неверное имя пользователя или пароль"
 msgctxt "#32207"
 msgid "Movie information unavailable"
 msgstr "Не удалось получить информацию о фильме"
+
+msgctxt "#32208"
+msgid "Kodi has not confirmed playback. Progress monitoring stopped."
+msgstr "Kodi не подтвердил запуск. Отслеживание позиции остановлено."
 
 msgctxt "#32211"
 msgid "Done"

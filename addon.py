@@ -120,6 +120,32 @@ def get_time(sec):
 
     return "%02d:%02d" %(min, sec)
 
+
+def configure_movie_stream(item, url, limit):
+    """Pass an explicit HLS preference to ISA without fetching or rewriting the URL."""
+    path = url.split('|', 1)[0].split('?', 1)[0].split('#', 1)[0].lower()
+    hls = path.startswith(('https://', 'http://')) and path.endswith('.m3u8')
+    mode = 'native'
+    if limit and hls and '|' not in url and xbmc.getCondVisibility('System.AddonIsEnabled(inputstream.adaptive)'):
+        try:
+            version = xbmcaddon.Addon('inputstream.adaptive').getAddonInfo('version')
+            major, minor = map(int, version.split('.')[:2])
+        except (RuntimeError, ValueError, AttributeError):
+            major, minor = 0, 0
+        if (major, minor) >= (20, 2):
+            item.setMimeType('application/vnd.apple.mpegurl')
+            item.setContentLookup(False)
+            item.setProperty('inputstream', 'inputstream.adaptive')
+            if major == 20:
+                item.setProperty('inputstream.adaptive.manifest_type', 'hls')
+            item.setProperty('inputstream.adaptive.stream_selection_type', 'fixed-res')
+            item.setProperty('inputstream.adaptive.chooser_resolution_max', limit)
+            mode = 'isa-fixed'
+    xbmc.log('Soap4.me movie stream format={} player={} requested={}'.format(
+        'm3u8' if hls else 'unknown', mode, limit or 'auto'),
+        xbmc.LOGWARNING if limit and mode == 'native' else xbmc.LOGDEBUG)
+
+
 class SoapPlayer(xbmc.Player):
 
     def __init__(self, *args, **kwargs):
@@ -143,6 +169,20 @@ class SoapPlayer(xbmc.Player):
         self.movie_url = url.split('|', 1)[0]
         self.play_id = uuid.uuid4().hex
         item.setProperty('soap4me.play_id', self.play_id)
+        self.started_waiting = time.monotonic()
+
+    def movie_event(self, event, level=xbmc.LOGDEBUG):
+        elapsed = int((time.monotonic() - self.started_waiting) * 1000)
+        xbmc.log('Soap4.me movie {} {} ms'.format(event, elapsed), level)
+
+    def onAVStarted(self):
+        if self.movie_url and self.playing_movie():
+            self.movie_event('av-ready')
+
+    def onPlayBackError(self):
+        # Kodi's error callback has no item identifier. Never act on it alone.
+        if self.movie_url and not self.finalized:
+            self.movie_event('player-error-event', xbmc.LOGWARNING)
 
     def playing_movie(self):
         if self.finalized or not self.isPlaying():
@@ -182,6 +222,8 @@ class SoapPlayer(xbmc.Player):
     def onPlayBackStarted(self):
         """Will be called when xbmc starts playing a file."""
         if not self.movie_url or self.playing_movie():
+            if self.movie_url:
+                self.movie_event('player-started')
             self.is_start = True
             self.play_callback(self)
         return super().onPlayBackStarted()
@@ -236,6 +278,19 @@ class SoapPlayer(xbmc.Player):
             total = self.total_time
         if self.movie_url and (not math.isfinite(pos) or pos <= 0):
             return
+        if self.movie_url and not self.watched_time:
+            # Only log known labels, never arbitrary text supplied by a stream.
+            codec = resolution = decoder = 'unknown'
+            with suppress(RuntimeError, AttributeError):
+                value = xbmc.getInfoLabel('VideoPlayer.VideoCodec').lower()
+                if value in ('h264', 'avc', 'hevc', 'h265', 'av1', 'vp9', 'mpeg2video', 'mpeg4'):
+                    codec = value
+                value = xbmc.getInfoLabel('VideoPlayer.VideoResolution').lower()
+                if value in ('480', '540', '576', '720', '1080', '1440', '2160', '4k', '8k'):
+                    resolution = value
+                if xbmc.getInfoLabel('Player.Process(videodecoder)'):
+                    decoder = 'hardware' if xbmc.getCondVisibility('Player.Process(videohwdecoder)') else 'software'
+            self.movie_event('first-position codec={} resolution={} decoder={}'.format(codec, resolution, decoder))
         self.watched_time = pos
         self.total_time = total
         self.ontime_callback(pos)
@@ -380,16 +435,19 @@ class SoapVideo(object):
         self.li.setProperty('StartOffset', str(pos))
         monitor = xbmc.Monitor()
         if self.movie:
-            p.bind_movie(self.url, self.li)
             self.li.setPath(self.url)
+            p.bind_movie(self.url, self.li)
+            p.movie_event('handoff')
             xbmcplugin.setResolvedUrl(h, True, self.li)
             deadline = time.monotonic() + 30
             while not monitor.abortRequested() and not p.is_start and not p.playing_movie():
                 if time.monotonic() >= deadline:
-                    xbmc.log('Soap4.me movie playback start timeout', xbmc.LOGERROR)
-                    message_error(l.movie_playback_error)
+                    p.movie_event('monitor-timeout', xbmc.LOGERROR)
+                    message_error(l.movie_monitor_timeout)
                     return
                 xbmc.sleep(250)
+            if not monitor.abortRequested():
+                p.movie_event('monitor-attached')
             try:
                 while not monitor.abortRequested() and p.playing_movie():
                     p.update_time()
@@ -648,6 +706,7 @@ class KodiConfig:
 class SoapConfig(object):
     def __init__(self):
         self.russian_titles = __addon__.getSetting('movie_title_language') == '1'
+        self.movie_limit = {'1': '720p', '2': '1080p'}.get(__addon__.getSetting('movie_quality'))
         self.quality = to_int(__addon__.getSetting('quality')) # 0 all, 1 SD, 2 720p, 3 FullHD, 4 4K
         self.translate = to_int(__addon__.getSetting('translate')) # 0 all, 1 subs, 2 voice
         self.audio =  to_int(__addon__.getSetting('audio')) == 1 # 0 all, 1 rus 2 orig
@@ -1777,6 +1836,7 @@ class SoapApi(object):
             message_error(l.movie_info_error)
 
     def play_movie(self, mid):
+        started = time.monotonic()
         try:
             movie, data = self._movie_detail(mid, playback=True)
             if not isinstance(data.get('stream_url'), str) or not data['stream_url']:
@@ -1787,6 +1847,8 @@ class SoapApi(object):
             except (TypeError, ValueError):
                 start_from = 0
             li = movie.playback_item()
+            configure_movie_stream(li, data['stream_url'], self.config.movie_limit)
+            xbmc.log('Soap4.me movie prepared {} ms'.format(int((time.monotonic() - started) * 1000)), xbmc.LOGDEBUG)
             SoapVideo('movie_{0}'.format(mid), data['stream_url'], start_from, li,
                       lambda: data.get('watched') in (1, '1') or self.movie_action(mid, 'watch'),
                       lambda pos: self.save_movie_position(mid, pos), self.client.cache, movie=True).play()

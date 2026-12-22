@@ -1096,6 +1096,109 @@ class AddonTests(unittest.TestCase):
         addon.xbmc.executebuiltin.assert_not_called()
         self.assertIsNone(self.cache.get('session'))
 
+    def test_movie_hls_limit_uses_optional_isa_only_for_explicit_preference(self):
+        option = ET.parse('resources/settings.xml').find(".//setting[@id='movie_quality']")
+        self.assertEqual(option.get('default'), '0')
+        url = 'https://example.invalid/path/master.M3U8?sig=private-signature'
+        for setting, version, expected in (('1', '20.2.0', '720p'), ('2', '21.5.0', '1080p'),
+                                           ('1', '22.0.1', '720p')):
+            self.credentials.update(movie_quality=setting, quality='4')
+            api = addon.SoapApi()
+            self.responses.append(dict(MOVIE, stream_url=url))
+            isa = MagicMock()
+            isa.getAddonInfo.return_value = version
+            item = addon.xbmcgui.ListItem.return_value
+            item.reset_mock()
+            with patch.object(addon.xbmc, 'getCondVisibility', return_value=True), patch.object(
+                    addon.xbmcaddon, 'Addon', return_value=isa), patch.object(addon.SoapVideo, 'play', autospec=True) as play:
+                self.assertTrue(api.play_movie(42))
+                self.assertEqual(play.call_args.args[0].url, url)
+            props = dict(call.args for call in item.setProperty.call_args_list)
+            self.assertEqual(props['inputstream'], 'inputstream.adaptive')
+            self.assertEqual(props['inputstream.adaptive.chooser_resolution_max'], expected)
+            self.assertEqual(props['inputstream.adaptive.stream_selection_type'], 'fixed-res')
+            self.assertEqual(props.get('inputstream.adaptive.manifest_type'), 'hls' if version.startswith('20.') else None)
+            item.setContentLookup.assert_called_once_with(False)
+            item.setMimeType.assert_called_once_with('application/vnd.apple.mpegurl')
+        self.assertEqual(self.paths(), ['/v2/movies/description/42/'] * 3)
+        self.assertNotIn('private-signature', str(addon.xbmc.log.call_args_list))
+
+    def test_movie_native_fallback_for_auto_missing_old_or_non_hls(self):
+        hls = 'https://example.invalid/movie.m3u8'
+        self.credentials['quality'] = '2'
+        self.assertIsNone(addon.SoapConfig().movie_limit)
+        for url, limit, enabled, version in (
+                (hls, None, True, '21.0.0'), (hls, '720p', False, '21.0.0'),
+                (hls, '720p', True, '19.9.9'), (hls, '1080p', True, '20.1.2'),
+                (hls, '720p', True, ''), (hls + '|Cookie=private-cookie', '720p', True, '21.0.0'),
+                ('https://example.invalid/movie.mp4?token=private-token.m3u8', '720p', True, '21.0.0')):
+            item = MagicMock()
+            isa = MagicMock()
+            isa.getAddonInfo.return_value = version
+            with patch.object(addon.xbmc, 'getCondVisibility', return_value=enabled), patch.object(
+                    addon.xbmcaddon, 'Addon', return_value=isa):
+                addon.configure_movie_stream(item, url, limit)
+            item.setProperty.assert_not_called()
+            item.setContentLookup.assert_not_called()
+            item.setMimeType.assert_not_called()
+        self.assertNotIn('private-', str(addon.xbmc.log.call_args_list))
+        self.assertEqual(self.requests, [])
+
+    def test_movie_startup_events_separate_player_av_and_first_time_without_secrets(self):
+        player = addon.SoapPlayer()
+        url = 'https://example.invalid/movie.m3u8?secret-token'
+        player.isPlaying = Mock(return_value=True)
+        player.getPlayingFile = Mock(return_value=url)
+        player.getTime = Mock(return_value=1)
+        player.getTotalTime = Mock(return_value=100)
+        player.set_callback(Mock(), Mock(), Mock(), Mock())
+        player.bind_movie(url, MagicMock())
+        self.now += 1
+        with patch.object(Player, 'onPlayBackStarted', create=True):
+            player.onPlayBackStarted()
+        self.now += 2
+        player.onAVStarted()
+        self.now += 1
+        with patch.object(addon.xbmc, 'getInfoLabel', side_effect=['HEVC', '1080', 'secret-decoder']), patch.object(
+                addon.xbmc, 'getCondVisibility', return_value=True):
+            player.update_time()
+            player.update_time()
+        player.onPlayBackError()
+        log = str(addon.xbmc.log.call_args_list)
+        for stage in ('player-started 1000 ms', 'av-ready 3000 ms', 'player-error-event 4000 ms',
+                      'first-position codec=hevc resolution=1080 decoder=hardware 4000 ms'):
+            self.assertIn(stage, log)
+        self.assertEqual(log.count('first-position'), 1)
+        self.assertNotIn('secret', log)
+        self.assertNotIn('example.invalid', log)
+        player.watched_time = False
+        with patch.object(addon.xbmc, 'getInfoLabel', return_value=url):
+            player.update_time()
+        self.assertNotIn('secret', str(addon.xbmc.log.call_args_list))
+
+    def test_movie_monitor_timeout_does_not_stop_or_retry(self):
+        video = self.video()
+        player = addon.SoapPlayer()
+        player.isPlaying = Mock(return_value=False)
+        player.stop = Mock()
+        addon.xbmc.Monitor.return_value.abortRequested.return_value = False
+
+        def advance(ms):
+            self.now += ms / 1000
+
+        with patch.object(addon, 'SoapPlayer', return_value=player), patch.object(
+                addon.xbmc, 'sleep', advance), patch.object(addon, 'message_error') as notify:
+            video.play()
+        notify.assert_called_once_with(addon.l.movie_monitor_timeout)
+        addon.xbmcplugin.setResolvedUrl.assert_called_once_with(1, True, video.li)
+        player.stop.assert_not_called()
+        log = str(addon.xbmc.log.call_args_list)
+        self.assertIn('handoff 0 ms', log)
+        self.assertIn('monitor-timeout 30000 ms', log)
+        self.assertNotIn('first-position', log)
+        self.assertEqual(self.paths(), [])
+
+
     def test_movie_description_resume_cancel_and_rewatch(self):
         detail = dict(MOVIE, stream_url='https://example.invalid/?private-signature',
                       watched=1, start_from='75', year='2020')

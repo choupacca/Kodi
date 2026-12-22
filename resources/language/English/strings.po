@@ -52,6 +52,14 @@ msgctxt "#30017"
 msgid "Russian"
 msgstr ""
 
+msgctxt "#30018"
+msgid "Maximum movie quality (HLS)"
+msgstr ""
+
+msgctxt "#30019"
+msgid "Auto (Kodi)"
+msgstr ""
+
 msgctxt "#30020"
 msgid "Episode list"
 msgstr ""
@@ -78,6 +86,10 @@ msgstr ""
 
 msgctxt "#30026"
 msgid "4K"
+msgstr ""
+
+msgctxt "#30027"
+msgid "1080p"
 msgstr ""
 
 msgctxt "#30031"
@@ -266,6 +278,10 @@ msgstr ""
 
 msgctxt "#32207"
 msgid "Movie information unavailable"
+msgstr ""
+
+msgctxt "#32208"
+msgid "Kodi has not confirmed playback. Progress monitoring stopped."
 msgstr ""
 
 msgctxt "#32211"

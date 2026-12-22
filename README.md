@@ -13,7 +13,11 @@ Choose **Show movies** to apply, **Back** to cancel, or **Reset search, filters 
 
 ## Family profiles
 
-Where the API supports it, **Profile** on the main menu shows the server selection. Choose an existing profile or **No profile**. Stop playback before switching. The add-on reuses one account session and verifies the server selection after a change. If it cannot confirm the profile, reopen the add-on when connectivity returns. No family setup is required for ordinary accounts.
+**Family profiles** is off by default in the add-on settings. Ordinary accounts can browse, play and save progress without calling `/family/`. If you use family profiles, enable this setting before browsing. Ordinary mode cannot detect profile changes on another device. If the first family check fails on an incompatible host, an ordinary account can turn the setting off again.
+
+Where supported, **Profile** in the main menu shows the server selection. Stop playback, then choose an existing profile or **No profile**. The add-on verifies the change using the same account session. Turning off discovery cannot bypass known profiles or a pending check.
+
+If a routine check times out, the last confirmed catalog in the same session remains available for local browsing only. If the result of a switch is unknown, reopen the add-on once connectivity returns. The server selection must be confirmed before access resumes.
 
 Catalogs, local flags and positions now use separate storage for each account and profile. Previously unscoped data is ignored, including unsent positions. The first catalog load for each profile uses the network. The family endpoints are based on another client's observations and are **unverified on Kodi's API host**.
 

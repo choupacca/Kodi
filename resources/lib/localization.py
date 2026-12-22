@@ -14,6 +14,7 @@ popular_movies = loc_str(32052)
 favorite_movies = loc_str(32053)
 all_movies = loc_str(32054)
 next_page = loc_str(32057)
+movie_info = loc_str(32058)
 add_to_favorite_movies = loc_str(32055)
 remove_from_favorite_movies = loc_str(32056)
 
@@ -43,6 +44,7 @@ error_auth = loc_str(32203)
 error_cred = loc_str(32204)
 movie_catalog_error = loc_str(32205)
 movie_playback_error = loc_str(32206)
+movie_info_error = loc_str(32207)
 
 done = loc_str(32211)
 

@@ -29,6 +29,7 @@ class Player:
 
 kodi = {name: MagicMock() for name in ('xbmc', 'xbmcgui', 'xbmcaddon', 'xbmcplugin', 'xbmcvfs')}
 kodi['xbmc'].Player = Player
+del kodi['xbmc'].Actor  # Matrix API by default. Exercise the newer setters separately.
 kodi['xbmc'].__version__ = '2.25.0'
 settings = kodi['xbmcaddon'].Addon.return_value
 settings.getLocalizedString.side_effect = str
@@ -224,6 +225,128 @@ class AddonTests(unittest.TestCase):
             self.assertIn('msgid "Profile · {0}"', po)
             for key in ('30014', '30015', '30016', '30017'):
                 self.assertIn('msgctxt "#' + key + '"', po)
+
+
+    def test_entry_movie_information_cached_static_fields_and_fresh_playback(self):
+        self.credentials.update(family_profiles='false', movie_title_language='1')
+        detail = dict(actors=[{'name': 'Ann', 'url': 'private-link'}, 'Ben'], writers=['Kate'],
+                      directors=[{'name': 'Sam'}], genres=['Drama'], description_ru='Сюжет',
+                      runtime='1ч 30м', stream_url='https://example.invalid/?private-link',
+                      start_from=321, liked=True, watched=1, cookie='secret-cookie', count=999)
+        row = dict(MOVIE, countries='UK, USA', interests=[{'name': 'Topic'}], franchise='Saga',
+                   title_original='Roma', covers={'small': 'poster'}, imdb_rating=8, imdb_votes='111')
+        self.responses.extend([[row], detail, dict(detail, stream_url='https://example.invalid/fresh', start_from=17)])
+        _, movie_url = self.open_folder(self.MOVIES)
+        item = addon.xbmcgui.ListItem.return_value
+        scope = self.cache.get('family')['scope']
+        command = item.addContextMenuItems.call_args.args[0][-1][1]
+        self.assertIn('movie_info, 42, ' + scope, command)
+        self.assertEqual(self.paths(), ['/v2/movies/'])
+        dialog = addon.xbmcgui.Dialog.return_value.info
+        dialog.reset_mock()
+        for _ in range(2):
+            with patch.object(sys, 'argv', ['plugin://test/', 'movie_info', '42', scope]):
+                addon.addon_main()
+        self.assertEqual(dialog.call_count, 2)
+        dialog.assert_called_with(item)
+        self.assertIn('page=PlayMovie&mid=42&scope=' + scope, item.setPath.call_args.args[0])
+        addon.xbmc.executebuiltin.assert_not_called()
+        addon.xbmcplugin.setResolvedUrl.assert_not_called()
+        cache = addon.SoapCache('Alice', 'ordinary')
+        saved = json.dumps(cache.get('movie_details'))
+        for value in ('private-link', 'secret-cookie', 'stream_url', 'start_from', 'watched', 'liked', 'count'):
+            self.assertNotIn(value, saved)
+        self.assertIn('Ann', saved)
+        self.assertEqual(self.paths(), ['/v2/movies/', '/v2/movies/description/42/'])
+        item.reset_mock()
+        self.open_folder(self.MOVIES)
+        info = item.setInfo.call_args.kwargs['infoLabels']
+        self.assertEqual(info['title'], 'Фильм')
+        self.assertEqual(info['originaltitle'], 'Roma')
+        self.assertEqual(info['playcount'], 0)
+        self.assertEqual(info['plot'], 'Сюжет')
+        self.assertEqual(info['genre'], ['Drama', 'Topic'])
+        self.assertEqual(info['country'], ['UK', 'USA'])
+        self.assertEqual(info['set'], 'Saga')
+        self.assertEqual(info['duration'], 5400)
+        self.assertEqual(info['director'], ['Sam'])
+        self.assertEqual(info['writer'], ['Kate'])
+        item.setCast.assert_called_once_with([{'name': 'Ann'}, {'name': 'Ben'}])
+        item.setRating.assert_called_once_with('imdb', 8, 111, True)
+        with patch.object(addon.SoapVideo, 'play', autospec=True) as play:
+            self.open_folder(movie_url)
+        video = play.call_args.args[0]
+        self.assertEqual(video.url, 'https://example.invalid/fresh')
+        self.assertEqual(video.start_from, 17)
+        self.assertEqual(self.paths(), ['/v2/movies/'] + ['/v2/movies/description/42/'] * 2)
+        self.assertNotIn('private-link', str(addon.xbmc.log.call_args_list))
+
+    def test_movie_tag_setters_on_kodi_20_and_newer(self):
+        movie = addon.SoapMovie(dict(MOVIE, title_original='Cinema', actors=['Ann'], genres=['Drama'],
+                                     countries=[{'name': 'UK'}], description='Plot', year=2020,
+                                     runtime='95 min', franchise='Saga', directors=['Sam'], writers=['Lee'],
+                                     imdb_rating='7,4', imdb_votes=17, kinopoisk_rating=9, soap_rating=8))
+        with patch.object(addon.xbmc, 'Actor', create=True, side_effect=lambda name: 'Actor ' + name):
+            item = addon.xbmcgui.ListItem.return_value
+            for create in (movie.playback_item, lambda: movie.menu().item(addon.KodiUrl({}))[2]):
+                item.reset_mock()
+                create()
+                item.setInfo.assert_not_called()
+                tag = item.getVideoInfoTag.return_value
+                tag.setMediaType.assert_called_once_with('movie')
+                tag.setTitle.assert_called_once_with('Movie')
+                tag.setOriginalTitle.assert_called_once_with('Cinema')
+                tag.setCast.assert_called_once_with(['Actor Ann'])
+                tag.setYear.assert_called_once_with(2020)
+                tag.setGenres.assert_called_once_with(['Drama'])
+                tag.setCountries.assert_called_once_with(['UK'])
+                tag.setSet.assert_called_once_with('Saga')
+                tag.setPlot.assert_called_once_with('Plot')
+                tag.setDuration.assert_called_once_with(5700)
+                tag.setPlaycount.assert_called_once_with(0)
+                tag.setDirectors.assert_called_once_with(['Sam'])
+                tag.setWriters.assert_called_once_with(['Lee'])
+                tag.setRating.assert_any_call(7.4, 17, 'imdb', True)
+                tag.setRating.assert_any_call(9, 0, 'kinopoisk', False)
+                tag.setRating.assert_any_call(8, 0, 'soap', False)
+
+    def test_playback_enriches_catalog_without_leaking_state_across_profiles(self):
+        self.responses.extend([family(7), dict(MOVIE, actors=['Alice'], description='Plot',
+                                               stream_url='https://example.invalid/signed', start_from=111),
+                               family(7), [dict(MOVIE, stream_url='sensitive', start_from=234)],
+                               OK, family(8), [MOVIE]])
+        self.api.family.bind()
+        with patch.object(addon.SoapVideo, 'play'):
+            self.assertTrue(self.api.play_movie(42))
+        card = self.api.get_movies('all')[0]
+        self.assertEqual(card.meta['cast'], ['Alice'])
+        self.assertEqual(card.description, 'Plot')
+        snapshot = self.api.client.cache.get('/movies/')['data'][0]
+        self.assertNotIn('start_from', snapshot)
+        self.assertNotIn('stream_url', snapshot)
+        with patch.object(Player, 'isPlaying', return_value=False, create=True):
+            self.api.family.switch('8')
+        self.assertIsNone(self.api.client.cache.get('movie_details'))
+        self.assertNotIn('cast', self.api.get_movies('popular')[0].meta)
+        self.assertEqual(self.paths().count('/v2/movies/description/42/'), 1)
+
+    def test_movie_details_expire_reject_invalid_and_keep_bound(self):
+        self.api.DETAIL_LIMIT = 2
+        self.responses.extend([{'id': 42, 'description': 'Old'}, {'description': 'New'},
+                               {'description': 'Other'}, {'description': 'Third'},
+                               {'ok': 0}, {'id': 11, 'description': 'Wrong'}, {}])
+        self.assertEqual(self.api._movie_detail(42)[0].plot(), 'Old')
+        self.now += self.api.DETAIL_TTL - 1
+        self.assertEqual(self.api._movie_detail(42)[0].plot(), 'Old')
+        self.now += 1
+        self.assertEqual(self.api._movie_detail(42)[0].plot(), 'New')
+        self.api._movie_detail(43)
+        self.api._movie_detail(44)
+        for _ in range(3):
+            with self.assertRaises(addon.SoapException):
+                self.api._movie_detail(45)
+        self.assertEqual(set(self.api._movie_details()), {'43', '44'})
+        self.assertEqual(len(self.requests), 7)
 
 
     def test_title_search_normalizes_words_and_punctuation(self):

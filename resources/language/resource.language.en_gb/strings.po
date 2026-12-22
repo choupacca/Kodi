@@ -232,6 +232,10 @@ msgctxt "#32044"
 msgid "Mark as Watched"
 msgstr ""
 
+msgctxt "#32058"
+msgid "Full movie information"
+msgstr ""
+
 msgctxt "#32101"
 msgid "Play"
 msgstr ""
@@ -258,6 +262,10 @@ msgstr ""
 
 msgctxt "#32204"
 msgid "Login or password are incorrect"
+msgstr ""
+
+msgctxt "#32207"
+msgid "Movie information unavailable"
 msgstr ""
 
 msgctxt "#32211"

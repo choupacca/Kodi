@@ -95,6 +95,7 @@ ACTIONS = (
     'unwatch',
     'mark_watched',
     'mark_unwatched',
+    'movie_info',
     'movie_like',
     'movie_unlike',
     'movie_watch',
@@ -622,6 +623,11 @@ class SoapHttpClient:
         if not valid(data):
             xbmc.log('Soap4.me invalid catalog', xbmc.LOGWARNING)
             raise SoapException('Invalid catalog')
+        if movies:
+            for row in data:
+                if isinstance(row, dict):
+                    row.pop('stream_url', None)
+                    row.pop('start_from', None)
         entry = {'at': now, 'data': data}
         if ttl:
             self.cache.set(url, entry)
@@ -842,10 +848,11 @@ class MenuRow(object):
         if self.meta and isinstance(self.meta, dict):
             info.update(self.meta)
 
-        li.setInfo(type=vtype, infoLabels=info)
         if info.get('mediatype') == 'movie':
             li.setArt({'poster': str(self.img)})
-            set_movie_ratings(li, self.ratings)
+            set_movie_info(li, info, self.ratings)
+        else:
+            li.setInfo(type=vtype, infoLabels=info)
 
         if self.context:
             context = self.context
@@ -1152,32 +1159,54 @@ def _movie_runtime_seconds(value):
         return 0
 
     runtime = value.strip().lower()
-    if not runtime:
+    if not runtime or len(runtime) > 64:
         return 0
-    if runtime.isdigit():
-        return int(runtime)
+    if runtime.isdecimal():
+        return _movie_runtime_seconds(int(runtime))
 
     hours = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:ч(?:ас(?:а|ов)?)?\.?|h(?:ours?)?)', runtime)
     minutes = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:м(?:ин(?:ут(?:а|ы)?)?)?\.?|min(?:ute)?s?)', runtime)
     if hours or minutes:
         hour_value = float(hours.group(1).replace(',', '.')) if hours else 0
         minute_value = float(minutes.group(1).replace(',', '.')) if minutes else 0
-        return max(0, int(hour_value * 3600 + minute_value * 60))
+        return _movie_runtime_seconds(hour_value * 3600 + minute_value * 60)
 
     colon_parts = runtime.split(':')
-    if len(colon_parts) in (2, 3) and all(part.isdigit() for part in colon_parts):
+    if len(colon_parts) in (2, 3) and all(part.isdecimal() for part in colon_parts):
         values = [int(part) for part in colon_parts]
         if len(values) == 2:
             values.insert(0, 0)
         hours_value, minutes_value, seconds_value = values
-        return max(0, hours_value * 3600 + minutes_value * 60 + seconds_value)
+        return _movie_runtime_seconds(hours_value * 3600 + minutes_value * 60 + seconds_value)
 
     return 0
 
 
-def set_movie_ratings(item, ratings):
-    for index, (source, value) in enumerate((ratings or {}).items()):
-        item.setRating(source, value, 0, index == 0)
+def set_movie_info(item, info, ratings):
+    """Use writable InfoTagVideo on Kodi 20+ and the Matrix ListItem API on 19."""
+    if hasattr(xbmc, 'Actor'):
+        tag = item.getVideoInfoTag()
+        setters = {
+            'mediatype': tag.setMediaType, 'title': tag.setTitle, 'originaltitle': tag.setOriginalTitle,
+            'plot': tag.setPlot, 'genre': tag.setGenres, 'country': tag.setCountries,
+            'year': tag.setYear, 'duration': tag.setDuration, 'set': tag.setSet,
+            'director': tag.setDirectors, 'writer': tag.setWriters, 'playcount': tag.setPlaycount
+        }
+        for key, setter in setters.items():
+            if key in info:
+                setter(info[key])
+        if info.get('cast'):
+            tag.setCast([xbmc.Actor(name) for name in info['cast']])
+        for index, (source, (value, votes)) in enumerate(ratings.items()):
+            tag.setRating(value, votes, source, index == 0)
+    else:
+        labels = dict(info)
+        actors = labels.pop('cast', [])
+        item.setInfo(type='video', infoLabels=labels)
+        if actors:
+            item.setCast([{'name': name} for name in actors])
+        for index, (source, (value, votes)) in enumerate(ratings.items()):
+            item.setRating(source, value, votes, index == 0)
 
 
 class SoapMovie(object):
@@ -1188,6 +1217,39 @@ class SoapMovie(object):
         self.mid = int(data['id'])
         self.russian_titles = russian_titles
 
+    def static_fields(self):
+        # A description also carries a signed stream, resume point and user state.
+        # Copy only display values, including only names from nested crew objects.
+        fields = {}
+        for key in ('title', 'title_original', 'title_ru', 'description', 'description_ru'):
+            value = self.data.get(key)
+            if isinstance(value, str) and value.strip():
+                fields[key] = value.strip()
+        duration = _movie_runtime_seconds(self.data.get('runtime'))
+        if duration:
+            fields['runtime'] = duration
+        for key in ('genres', 'interests', 'countries', 'actors', 'directors', 'writers'):
+            names = _movie_names(self.data.get(key))
+            if names:
+                fields[key] = names
+        if catalog.year(self.data.get('year')):
+            fields['year'] = catalog.year(self.data['year'])
+        if catalog.franchise(self.data):
+            fields['franchise'] = catalog.franchise(self.data)
+        if self.poster() != icon:
+            fields['covers'] = {'big': self.poster()}
+        for source, (rating, votes) in self.ratings().items():
+            fields[source + '_rating'] = rating
+            if votes:
+                fields[source + '_votes'] = votes
+        return fields
+
+    def enrich(self, fields):
+        # Keep catalog titles, filter keys and current ratings consistent across pages.
+        for key, value in fields.items():
+            if not self.data.get(key) or key in ('description', 'description_ru', 'actors', 'directors', 'writers'):
+                self.data[key] = value
+
     def title(self):
         order = ('title_ru', 'title', 'title_original') if self.russian_titles else ('title', 'title_original', 'title_ru')
         for field in order:
@@ -1197,9 +1259,13 @@ class SoapMovie(object):
         return str(self.mid)
 
     def ratings(self):
-        values = {source: catalog.rating(self.data.get(source + '_rating'))
-                  for source in ('imdb', 'kinopoisk')}
-        return {key: value for key, value in values.items() if value}
+        values = {}
+        for source in ('imdb', 'kinopoisk', 'soap'):
+            rating = catalog.rating(self.data.get(source + '_rating'))
+            if rating:
+                votes = str(self.data.get(source + '_votes', ''))
+                values[source] = (rating, int(votes) if re.fullmatch('[0-9]{1,9}', votes) else 0)
+        return values
 
     def plot(self):
         return _movie_text(self.data.get('description_ru')) or _movie_text(self.data.get('description'))
@@ -1215,8 +1281,8 @@ class SoapMovie(object):
             'mediatype': 'movie',
             'title': title,
             'plot': self.plot(),
-            'genre': ', '.join(catalog.topics(self.data)),
-            'country': _movie_text(self.data.get('countries'))
+            'genre': catalog.topics(self.data),
+            'country': _movie_names(self.data.get('countries'))
         }
         watched = catalog.flag(self.data.get('watched'))
         if watched is not None:
@@ -1226,10 +1292,9 @@ class SoapMovie(object):
             'originaltitle': original if original != title else '',
             'year': catalog.year(self.data.get('year')),
             'duration': _movie_runtime_seconds(self.data.get('runtime')),
-            'rating': catalog.rating(self.data.get('imdb_rating')),
             'cast': _movie_names(self.data.get('actors')),
-            'director': _movie_text(self.data.get('directors')),
-            'writer': _movie_text(self.data.get('writers')),
+            'director': _movie_names(self.data.get('directors')),
+            'writer': _movie_names(self.data.get('writers')),
             'set': catalog.franchise(self.data)
         }
         metadata.update((key, value) for key, value in optional.items() if value not in (None, '', [], 0))
@@ -1239,8 +1304,7 @@ class SoapMovie(object):
         poster = self.poster()
         li = xbmcgui.ListItem(label=self.title())
         li.setArt({'icon': str(poster), 'thumb': str(poster), 'poster': str(poster)})
-        li.setInfo(type='video', infoLabels=self.metadata())
-        set_movie_ratings(li, self.ratings())
+        set_movie_info(li, self.metadata(), self.ratings())
         li.setProperty('IsPlayable', 'true')
         return li
 
@@ -1251,7 +1315,8 @@ class SoapMovie(object):
         watched_label = l.mark_as_unwatched if self.data.get('watched') else l.mark_as_watched
         return [
             (favorite_label, 'RunScript(plugin.video.soap4.me, {0}, {1})'.format(favorite_action, self.mid)),
-            (watched_label, 'RunScript(plugin.video.soap4.me, {0}, {1})'.format(watched_action, self.mid))
+            (watched_label, 'RunScript(plugin.video.soap4.me, {0}, {1})'.format(watched_action, self.mid)),
+            (l.movie_info, 'RunScript(plugin.video.soap4.me, movie_info, {0})'.format(self.mid))
         ]
 
     def menu(self):
@@ -1537,6 +1602,8 @@ class SoapApi(object):
 
     MOVIE_TTL = 3600
     MOVIE_STALE_TTL = 86400
+    DETAIL_TTL = 86400
+    DETAIL_LIMIT = 100
     PAGE_SIZE = 100
 
     def _movie_changes(self):
@@ -1549,6 +1616,16 @@ class SoapApi(object):
                 if isinstance(change, list) and len(change) == 2
                 and isinstance(change[0], (float, int)) and change[0] >= cutoff}
 
+    def _movie_details(self):
+        # One small profile-local file per listing, not a file lookup per movie.
+        saved = self.client.cache.get('movie_details')
+        if not isinstance(saved, dict):
+            return {}
+        now = time.time()
+        return {key: entry for key, entry in saved.items()
+                if isinstance(entry, dict) and isinstance(entry.get('data'), dict)
+                and isinstance(entry.get('at'), (float, int)) and 0 <= now - entry['at'] < self.DETAIL_TTL}
+
     def _movies(self, kind):
         url = self.POPULAR_MOVIES_URL if kind == 'popular' else self.MOVIES_URL
         try:
@@ -1558,6 +1635,7 @@ class SoapApi(object):
             return []
 
         changes = self._movie_changes()
+        details = self._movie_details()
         movies = []
         for row in snapshot['data']:
             try:
@@ -1565,6 +1643,9 @@ class SoapApi(object):
             except (ValueError, KeyError, TypeError, OverflowError):
                 xbmc.log('Soap4.me skipped malformed movie', xbmc.LOGWARNING)
                 continue
+            detail = details.get(str(movie.mid))
+            if detail:
+                movie.enrich(detail['data'])
             for field in ('liked', 'watched'):
                 change = changes.get('{}_{}'.format(movie.mid, field))
                 if change and change[0] >= snapshot['at']:
@@ -1641,18 +1722,70 @@ class SoapApi(object):
     def save_movie_position(self, mid, position):
         return self._save_position(self.MOVIE_SAVE_POSITION_URL.format(mid=mid), {'time': int(position)})
 
+    def _movie_detail(self, mid, playback=False):
+        details = self._movie_details()
+        key = str(mid)
+        fields = details.get(key, {}).get('data', {})
+        data = {}
+        if playback or not fields:
+            data = self.client.request(self.MOVIE_DESCRIPTION_URL.format(mid=mid))
+            if (not isinstance(data, dict) or data.get('ok') in (0, '0')
+                    or str(data.get('id', mid)) != key):
+                raise SoapException('Invalid description')
+            fresh = SoapMovie(dict(data, id=mid)).static_fields()
+            if fresh:
+                fields.update(fresh)
+                details.pop(key, None)
+                details[key] = {'at': time.time(), 'data': fields}
+                if len(details) > self.DETAIL_LIMIT:
+                    del details[next(iter(details))]
+                self.client.cache.set('movie_details', details)
+            elif not playback:
+                raise SoapException('Empty description')
+
+        # Preserve list-only fields when the description is sparse. Never fetch a list here.
+        card = {}
+        for url in (self.MOVIES_URL, self.POPULAR_MOVIES_URL):
+            snapshot = self.client.cache.get(url)
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get('data'), list):
+                continue
+            card = next((row for row in snapshot['data'] if isinstance(row, dict)
+                         and str(row.get('id')) == key), {})
+            if card:
+                break
+        if card:
+            change = self._movie_changes().get('watched_' + key)
+            if change and isinstance(snapshot.get('at'), (float, int)) and change[0] >= snapshot['at']:
+                card['watched'] = change[1]
+        if 'watched' in data:
+            card['watched'] = data['watched']
+        movie = SoapMovie(dict(card, id=mid), self.config.russian_titles)
+        movie.enrich(fields)
+        return movie, data
+
+    def show_movie_info(self, mid):
+        try:
+            movie, _ = self._movie_detail(mid)
+            state = self.family.check_scope()
+            item = movie.playback_item()
+            item.setPath('plugin://plugin.video.soap4.me/?page=PlayMovie&mid={}&scope={}'.format(mid, state['scope']))
+            if not xbmcgui.Dialog().info(item):
+                message_error(l.movie_info_error)
+        except ProfileError:
+            raise
+        except (SoapException, RuntimeError):
+            message_error(l.movie_info_error)
+
     def play_movie(self, mid):
         try:
-            data = self.client.request(self.MOVIE_DESCRIPTION_URL.format(mid=mid))
-            if (not isinstance(data, dict) or data.get('ok') == 0
-                    or not isinstance(data.get('stream_url'), str) or not data['stream_url']):
+            movie, data = self._movie_detail(mid, playback=True)
+            if not isinstance(data.get('stream_url'), str) or not data['stream_url']:
                 raise SoapException('stream_url is missing')
             try:
                 start_from = float(data.get('start_from') or 0)
                 start_from = max(0, start_from)
             except (TypeError, ValueError):
                 start_from = 0
-            movie = SoapMovie(dict(data, id=mid), self.config.russian_titles)
             li = movie.playback_item()
             SoapVideo('movie_{0}'.format(mid), data['stream_url'], start_from, li,
                       lambda: data.get('watched') in (1, '1') or self.movie_action(mid, 'watch'),
@@ -1984,6 +2117,9 @@ def addon_main():
             scope = parts.scope if parts is not None else (sys.argv[3] if len(sys.argv) > 3 else None)
             api.prepare_profile(parts, scope)
         if api.is_auth and parts is None:
+            if action == 'movie_info':
+                api.show_movie_info(int(sys.argv[2]))
+                return
             if run_action(api, action, sys.argv[2]):
                 xbmc.executebuiltin('Container.Refresh')
                 message_ok(l.done)

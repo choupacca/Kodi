@@ -232,6 +232,10 @@ msgctxt "#32044"
 msgid "Mark as Watched"
 msgstr "Пометить как просмотренный"
 
+msgctxt "#32058"
+msgid "Full movie information"
+msgstr "Полная информация о фильме"
+
 msgctxt "#32101"
 msgid "Play"
 msgstr "Воспроизвести"
@@ -259,6 +263,10 @@ msgstr "Ошибка авторизации"
 msgctxt "#32204"
 msgid "Login or password are incorrect"
 msgstr "Неверное имя пользователя или пароль"
+
+msgctxt "#32207"
+msgid "Movie information unavailable"
+msgstr "Не удалось получить информацию о фильме"
 
 msgctxt "#32211"
 msgid "Done"

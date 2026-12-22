@@ -280,3 +280,7 @@ msgstr "Не удалось загрузить каталог фильмов"
 msgctxt "#32206"
 msgid "Unable to play this movie"
 msgstr "Не удалось воспроизвести фильм"
+
+msgctxt "#32057"
+msgid "Next page"
+msgstr "Следующая страница"

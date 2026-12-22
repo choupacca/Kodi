@@ -13,6 +13,7 @@ latest_movies = loc_str(32051)
 popular_movies = loc_str(32052)
 favorite_movies = loc_str(32053)
 all_movies = loc_str(32054)
+next_page = loc_str(32057)
 add_to_favorite_movies = loc_str(32055)
 remove_from_favorite_movies = loc_str(32056)
 

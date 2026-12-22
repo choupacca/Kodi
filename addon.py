@@ -8,13 +8,15 @@ import datetime as dt
 import re
 import resources.lib.localization as l
 
-try:
-    import ssl
-    ssl._create_default_https_context = ssl._create_unverified_context
-except:
-    pass
+import ssl
+import math
+import uuid
+import http.client
+import email.utils
+import tempfile
+import zlib
+from contextlib import contextmanager, suppress
 
-__version__ = '1.3.0'
 __settings__ = xbmcaddon.Addon(id='plugin.video.soap4.me')
 
 DEBUG = False
@@ -22,19 +24,12 @@ DEBUG = False
 if DEBUG:
     sys.path.append('/Users/ufian/tests/soap4me/debug-eggs/pycharm-debug')
 
-try:
-    import json
-except:
-    import simplejson as json
-try:
-    import hashlib
-except:
-    import md5 as hashlib
+import json
+import hashlib
 
 from collections import defaultdict
 import http.cookiejar
 import gzip
-import io
 import shutil
 import time
 
@@ -97,7 +92,10 @@ if sys.argv[1] not in ACTIONS:
 
 
 class SoapException(Exception):
-    pass
+    def __init__(self, message='', code=None):
+        super().__init__(message)
+        self.code = code
+
 
 def get_time(sec):
     sec = int(sec)
@@ -109,24 +107,41 @@ def get_time(sec):
 class SoapPlayer(xbmc.Player):
 
     def __init__(self, *args, **kwargs):
-        super(SoapPlayer, self).__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs)
         self.is_start = False
         self.watched_time = False
         self.total_time = False
         self.end_callback = None
         self.stop_callback = None
         self.ontime_callback = None
-        self.save_final_before_watched = False
-        self.inclusive_watched_threshold = False
+        self.movie_url = None
+        self.finalized = False
 
-    def set_callback(self, play_callback, end_callback=None, stop_callback=None, ontime_callback=None,
-                     save_final_before_watched=False, inclusive_watched_threshold=False):
+    def set_callback(self, play_callback, end_callback, stop_callback, ontime_callback):
         self.play_callback = play_callback
         self.end_callback = end_callback
         self.stop_callback = stop_callback
         self.ontime_callback = ontime_callback
-        self.save_final_before_watched = save_final_before_watched
-        self.inclusive_watched_threshold = inclusive_watched_threshold
+
+    def bind_movie(self, url, item):
+        self.movie_url = url.split('|', 1)[0]
+        self.play_id = uuid.uuid4().hex
+        item.setProperty('soap4me.play_id', self.play_id)
+
+    def playing_movie(self):
+        if self.finalized or not self.isPlaying():
+            return False
+        try:
+            # Kodi may resolve a redirect. Prefer our item marker when available.
+            play_id = self.getPlayingItem().getProperty('soap4me.play_id')
+            if play_id:
+                return play_id == self.play_id
+        except (AttributeError, RuntimeError):
+            pass
+        try:
+            return self.getPlayingFile().split('|', 1)[0] == self.movie_url
+        except RuntimeError:
+            return False
 
     def _finished(self):
         if not self.watched_time or not self.total_time or self.end_callback is None:
@@ -134,94 +149,151 @@ class SoapPlayer(xbmc.Player):
         if self.watched_time <= 0 or self.total_time <= 0:
             return False
         progress = self.watched_time / self.total_time
-        return progress >= 0.9 if self.inclusive_watched_threshold else progress > 0.9
+        return progress >= 0.9 if self.movie_url else progress > 0.9
 
     def _finalize(self):
+        if self.movie_url:
+            if self.finalized or not self.is_start:
+                return
+            self.finalized = True
         finished = self._finished()
         if self.watched_time and self.stop_callback is not None \
-                and (self.save_final_before_watched or not finished):
+                and (self.movie_url or not finished):
             self.stop_callback(self.watched_time)
         if finished:
             self.end_callback()
 
     def onPlayBackStarted(self):
         """Will be called when xbmc starts playing a file."""
-        self.is_start = True
-        self.play_callback(self)
-        return super(SoapPlayer, self).onPlayBackStarted()
+        if not self.movie_url or self.playing_movie():
+            self.is_start = True
+            self.play_callback(self)
+        return super().onPlayBackStarted()
 
     def onPlayBackEnded(self):
         """Will be called when xbmc stops playing a file."""
         self._finalize()
 
-        return super(SoapPlayer, self).onPlayBackEnded()
+        return super().onPlayBackEnded()
 
     def onPlayBackStopped(self):
         """Will be called when user stops xbmc playing a file."""
 
         self._finalize()
 
-        return super(SoapPlayer, self).onPlayBackStopped()
+        return super().onPlayBackStopped()
 
     def onPlayBackPaused(self):
         """Will be called when user pauses a playing file."""
-        if self.watched_time:
+        if self.movie_url:
+            if not self.playing_movie():
+                return
+            self.update_time()
+        if self.watched_time and not self.finalized:
             self.stop_callback(self.watched_time)
-        return super(SoapPlayer, self).onPlayBackPaused()
+        return super().onPlayBackPaused()
 
     def onPlayBackResumed(self):
         """Will be called when user resumes a paused file."""
-        return super(SoapPlayer, self).onPlayBackResumed()
+        return super().onPlayBackResumed()
 
     def is_soap_play(self, url):
+        if not self.is_start:
+            return True
+        if not self.isPlaying() or url not in self.getPlayingFile():
+            return False
         self.update_time()
-        return not self.is_start or (self.isPlaying() and url in self.getPlayingFile())
+        return True
 
     def update_time(self):
+        if self.movie_url:
+            if not self.playing_movie():
+                return
+            self.is_start = True
         try:
-            self.watched_time = self.getTime()
-            self.total_time = self.getTotalTime()
-
-            if self.ontime_callback is not None:
-                self.ontime_callback(self.watched_time)
-        except:
-            pass
+            pos = self.getTime()
+        except RuntimeError:
+            return
+        try:
+            total = self.getTotalTime()
+        except RuntimeError:
+            total = self.total_time
+        if self.movie_url and (not math.isfinite(pos) or pos <= 0):
+            return
+        self.watched_time = pos
+        self.total_time = total
+        self.ontime_callback(pos)
 
 
 class SoapVideo(object):
-    SAVE_INTERVAL = 30
+    SAVE_INTERVAL = 120
+    LOCAL_INTERVAL = 15
 
-    def __init__(self, eid, url, start_from, li, cb_watched, cb_save_pos, resolved=False,
-                 periodic_remote_save=False, url_independent_monitor=False):
+    def __init__(self, eid, url, start_from, li, cb_watched, cb_save_pos, cache, movie=False):
         self.eid = eid
         self.li = li
         self.url = url
         self.start_from = start_from
         self.cb_watched = cb_watched
-        self.cp_save_pos = cb_save_pos
-        self.resolved = resolved
-        self.periodic_remote_save = periodic_remote_save
-        self.url_independent_monitor = url_independent_monitor
-        self.last_saved_at = 0
-        self.cache = SoapCache(soappath, 15)
+        self.cb_save_pos = cb_save_pos
+        self.movie = movie
+        self.cache = cache
+        self.pos_key = 'pos_{}'.format(eid)
+        self.last_saved = None
+        self.last_attempt = None
+        self.last_local_at = self.last_saved_at = time.monotonic()
+        self.last_local = None
 
-    def set_pos(self, position):
-        self.cache.set("pos_{0}".format(self.eid), "{0}".format(position))
+    def save(self, pos):
+        if not self.movie:
+            self.cache.set(self.pos_key, pos)
+            with suppress(SoapException):
+                self.cb_save_pos(pos)
+            return
+        seconds = int(pos)
+        if seconds <= 0:
+            return
+        if seconds == self.last_saved:
+            if self.last_local != seconds:
+                self.cache.rm(self.pos_key)
+                self.last_local = seconds
+            return
+        if (seconds == self.last_attempt == self.last_local
+                and time.monotonic() - self.last_saved_at < self.LOCAL_INTERVAL):
+            return
+        self.cache.set(self.pos_key, seconds)
+        self.last_attempt = self.last_local = seconds
+        self.last_local_at = self.last_saved_at = time.monotonic()
+        if self.cb_save_pos(seconds):
+            self.last_saved = seconds
+            self.cache.rm(self.pos_key)
 
-    def rm_pos(self):
-        self.cache.set("pos_{0}".format(self.eid), "")
+    def tick(self, pos):
+        if not self.movie:
+            self.cache.set(self.pos_key, pos)
+            return
+        now = time.monotonic()
+        seconds = int(pos)
+        if seconds <= 0:
+            return
+        if seconds == self.last_saved or now - self.last_saved_at >= self.SAVE_INTERVAL:
+            self.save(pos)
+        elif seconds != self.last_local and now - self.last_local_at >= self.LOCAL_INTERVAL:
+            self.cache.set(self.pos_key, seconds)
+            self.last_local = seconds
+            self.last_local_at = now
 
     def get_pos(self):
-        pos = self.cache.get("pos_{0}".format(self.eid), use_lifetime=False)
-
-        if pos is False or pos == "":
-            pos = 0
+        local = self.cache.get(self.pos_key)
         try:
-            pos = max(float(pos), float(self.start_from))
-        except (TypeError, ValueError):
-            pos = 0
-
-        if pos < 10:
+            # Only unsent movie progress is kept locally, including a seek backwards.
+            if self.movie:
+                pos = float(local or self.start_from)
+            else:
+                pos = max(float(local or 0), float(self.start_from))
+        except (ValueError, TypeError, OverflowError):
+            return 0
+        if not math.isfinite(pos) or pos < 10:
             return 0
 
         dialog = xbmcgui.Dialog()
@@ -238,6 +310,8 @@ class SoapVideo(object):
         pos = self.get_pos()
 
         if pos < 0:  # cancel
+            if self.movie:
+                xbmcplugin.setResolvedUrl(h, False, self.li)
             return
 
         p = SoapPlayer()
@@ -246,8 +320,9 @@ class SoapVideo(object):
         def watched_cb():
             if not watched_sent[0]:
                 watched_sent[0] = True
-                self.rm_pos()
-                self.cb_watched()
+                with suppress(SoapException):
+                    if self.cb_watched() and not self.movie:
+                        self.cache.rm(self.pos_key)
 
         def play_callback(player):
             # 0 - default, 1 - translate, 2 - original
@@ -285,273 +360,237 @@ class SoapVideo(object):
                 if subtitle == 3:
                     player.disableSubtitles()
 
-        def stop_cb(pos):
-            self.set_pos(pos)
-            self.cp_save_pos(pos)
-
-        def time_cb(pos):
-            self.set_pos(pos)
-            now = time.time()
-            if self.periodic_remote_save and pos > 0 and now - self.last_saved_at >= self.SAVE_INTERVAL:
-                self.cp_save_pos(pos)
-                self.last_saved_at = now
-
-        p.set_callback(
-            play_callback=play_callback,
-            end_callback=watched_cb,
-            stop_callback=stop_cb,
-            ontime_callback=time_cb,
-            save_final_before_watched=self.url_independent_monitor,
-            inclusive_watched_threshold=self.url_independent_monitor
-        )
-
+        p.set_callback(play_callback, watched_cb, self.save, self.tick)
         self.li.setProperty('StartOffset', str(pos))
-        if self.resolved:
+        monitor = xbmc.Monitor()
+        if self.movie:
+            p.bind_movie(self.url, self.li)
             self.li.setPath(self.url)
             xbmcplugin.setResolvedUrl(h, True, self.li)
+            deadline = time.monotonic() + 30
+            while not monitor.abortRequested() and not p.is_start and not p.playing_movie():
+                if time.monotonic() >= deadline:
+                    xbmc.log('Soap4.me movie playback start timeout', xbmc.LOGERROR)
+                    message_error(l.movie_playback_error)
+                    return
+                xbmc.sleep(250)
+            try:
+                while not monitor.abortRequested() and p.playing_movie():
+                    p.update_time()
+                    xbmc.sleep(1000)
+            finally:
+                # A stop callback may be late or absent when Kodi changes files.
+                p._finalize()
         else:
             p.play(self.url, self.li)
-
-        self.last_saved_at = time.time()
-        monitor = xbmc.Monitor()
-        if self.url_independent_monitor:
-            deadline = time.time() + 30
-            while not monitor.abortRequested and time.time() < deadline and not p.isPlaying():
-                xbmc.sleep(250)
-            if not p.isPlaying():
-                xbmc.log('Soap4.me movie playback failed to start within 30 seconds', xbmc.LOGERROR)
-                message_error(l.movie_playback_error)
-                return
-            while not monitor.abortRequested and p.isPlaying():
-                p.update_time()
-                xbmc.sleep(1000)
-        else:
             xbmc.sleep(1000)
-            while p.is_soap_play(self.url) and not monitor.abortRequested:
+            deadline = time.monotonic() + 30
+            while not monitor.abortRequested() and p.is_soap_play(self.url):
+                if not p.is_start and time.monotonic() >= deadline:
+                    break
                 xbmc.sleep(1000)
 
-        return
 
+class SoapCache:
+    """All persistent state, including cookies and resume points, belongs to one login."""
 
-class SoapCache(object):
-    def __init__(self, path, lifetime=30):
-        self.path = os.path.join(path, "cache")
-        if not os.path.exists(self.path):
-            os.makedirs(self.path)
+    def __init__(self, login):
+        self.path = os.path.join(soappath, hashlib.sha256(login.encode('utf-8')).hexdigest())
+        os.makedirs(self.path, mode=0o700, exist_ok=True)
 
-        self.lifetime = lifetime
+    def filename(self, key):
+        return os.path.join(self.path, hashlib.sha256(key.encode('utf-8')).hexdigest())
 
-    def get(self, cache_id, use_lifetime=True):
-        cache_id = "".join(c for c in cache_id if c not in ",./")
-        filename = os.path.join(self.path, cache_id)
-        if not os.path.exists(filename) or not os.path.isfile(filename):
-            return False
-
-        max_time = time.time() - self.lifetime * 60
-        if use_lifetime and self and os.path.getmtime(filename) <= max_time:
-            return False
-
-        with open(filename, "rb") as f:
-            data = f.read()
-            if isinstance(data, bytes):
-                data = data.decode('utf-8')
-            return data
-
-    def set(self, cache_id, text):
-        cache_id = "".join(c for c in cache_id if c not in ",./")
-        filename = os.path.join(self.path, cache_id)
-        with open(filename, "wb") as f:
-            if isinstance(text, str):
-                text = text.encode('utf-8')
-            f.write(text)
-
-    def rm(self, cache_id):
-        cache_id = "".join(c for c in cache_id if c not in ",./")
-        filename = os.path.join(self.path, cache_id)
-        if os.path.exists(filename):
-            os.remove(filename)
-
-    def rmall(self):
-        shutil.rmtree(self.path)
-        os.makedirs(self.path)
-
-
-class SoapCookies(object):
-    def __init__(self):
-        self.CJ = http.cookiejar.CookieJar()
-        self._cookies = None
-        self.path = soappath
-
-    def _cookies_init(self):
-        if self.CJ is None:
-            return
-
-        urllib.request.install_opener(
-            urllib.request.build_opener(
-                urllib.request.HTTPCookieProcessor(self.CJ)
-            )
-        )
-
-        self.cookie_path = os.path.join(self.path, 'cookies')
-        if not os.path.exists(self.cookie_path):
-            os.makedirs(self.cookie_path)
-            # print '[%s]: os.makedirs(cookie_path=%s)' % (addon_id, cookie_path)
-
-    def _cookies_load(self, req):
-        if self.CJ is None:
-            return
-
-        cookie_send = {}
-        for cookie_fname in os.listdir(self.cookie_path):
-            cookie_file = os.path.join(self.cookie_path, cookie_fname)
-            if os.path.isfile(cookie_file):
-                cf = open(cookie_file, 'r')
-                cookie_send[os.path.basename(cookie_file)] = cf.read()
-                cf.close()
-                # else: print '[%s]: NOT os.path.isfile(cookie_file=%s)' % (addon_id, cookie_file)
-
-        cookie_string = urllib.parse.urlencode(cookie_send).replace('&', '; ')
-        req.add_header('Cookie', cookie_string)
-
-    def _cookies_save(self):
-        if self.CJ is None:
-            return
-
-        for Cook in self.CJ:
-            cookie_file = os.path.join(self.cookie_path, Cook.name)
-            cf = open(cookie_file, 'w')
-            cf.write(Cook.value)
-            cf.close()
-
-
-class SoapHttpClient(SoapCookies):
-    HOST = 'https://api.soap4.me/v2'
-
-    def __init__(self):
-        self.token = None
-        self.cache = SoapCache(soappath, 5)
-        SoapCookies.__init__(self)
-
-    def set_token(self, token):
-        self.token = token
-
-    def _post_data(self, params=None):
-        if not isinstance(params, dict):
-            return None
-        return urllib.parse.urlencode(params).encode('utf-8')
-
-    def _request(self, url, params=None):
-        # Never log request bodies: authentication and action bodies may contain secrets.
-        xbmc.log('Soap4.me request: {0} {1}'.format('POST' if params is not None else 'GET', url))
-        self._cookies_init()
-
-        req = urllib.request.Request(self.HOST + url)
-        req.add_header('User-Agent', 'Kodi: plugin.soap4me v{0}'.format(__version__))
-        req.add_header('Accept-encoding', 'gzip')
-        req.add_header('Kodi-Debug', '{0} {1}'.format(xbmc.getInfoLabel('System.BuildVersion'), sys.argv[1]))
-
-        if self.token is not None:
-            self._cookies_load(req)
-            req.add_header('X-API-TOKEN', self.token)
-
-        post_data = self._post_data(params)
-        if params is not None:
-            req.add_header('Content-Type', 'application/x-www-form-urlencoded')
-        
-        response = urllib.request.urlopen(req, post_data)
-
-
-        self._cookies_save()
-
-        text = None
-        if response.info().get('Content-Encoding') == 'gzip':
-            buffer = io.BytesIO(response.read())
-            fstream = gzip.GzipFile(fileobj=buffer)
-            text = fstream.read()
-        else:
-            text = response.read()
-            response.close()
-
-        return text
-
-    def request(self, url, params=None, use_cache=False):
-        text = None
-        if use_cache:
-            text = self.cache.get(url)
-
-        if text is None or not text :
-            text = self._request(url, params)
-
-            if use_cache:
-                self.cache.set(url, text)
-
+    def get(self, key):
         try:
-            return json.loads(text)
-        except:
-            return text
+            with open(self.filename(key), encoding='utf-8') as stream:
+                return json.load(stream)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            xbmc.log('Soap4.me cache read failed', xbmc.LOGWARNING)
+            return None
 
-    def clean(self, url):
-        self.cache.rm(url)
+    @contextmanager
+    def atomic_write(self, key):
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.path, delete=False) as stream:
+                temp = stream.name
+        except OSError:
+            xbmc.log('Soap4.me cache unavailable', xbmc.LOGWARNING)
+            yield None
+            return
+        try:
+            yield temp
+            os.replace(temp, self.filename(key))
+            temp = None
+        except OSError:
+            xbmc.log('Soap4.me cache write failed', xbmc.LOGWARNING)
+        finally:
+            if temp:
+                with suppress(OSError):
+                    os.remove(temp)
 
-    def clean_all(self):
-        self.cache.rmall()
+    def set(self, key, value):
+        with self.atomic_write(key) as temp:
+            if temp is None:
+                return
+            with open(temp, 'w', encoding='utf-8') as stream:
+                json.dump(value, stream, ensure_ascii=False, separators=(',', ':'))
+
+    def rm(self, key):
+        with suppress(FileNotFoundError):
+            os.remove(self.filename(key))
+
+
+class TemporaryError(SoapException):
+    pass
+
+
+def retry_after(value):
+    try:
+        if str(value).strip().isdigit():
+            return int(value)
+        return max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 60
+
+
+class SoapHttpClient:
+    HOST = 'https://api.soap4.me/v2'
+    TIMEOUT = 15
+
+    def __init__(self, login):
+        self.cache = SoapCache(login)
+        self.token = None
+        self.cookies = http.cookiejar.MozillaCookieJar(self.cache.filename('cookies'))
+        self.offline = False
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookies))
+
+    def request(self, url, params=None):
+        # A player can outlive its session. Only explicit login may run without a token.
+        if not self.token and url != SoapAuth.AUTH_URL:
+            raise SoapException('No active session', 401)
+        if self.offline:
+            raise TemporaryError()
+        until = self.cache.get('retry_until')
+        if isinstance(until, (int, float)) and until > time.time():
+            xbmc.log('Soap4.me request deferred (Retry-After)', xbmc.LOGWARNING)
+            raise TemporaryError()
+
+        body = urllib.parse.urlencode(params).encode() if params is not None else None
+        req = urllib.request.Request(self.HOST + url, data=body)
+        req.add_header('User-Agent', 'Kodi: plugin.soap4me v{0}'.format(addon_version))
+        req.add_header('Accept-Encoding', 'gzip')
+        if self.token:
+            req.add_unredirected_header('X-API-TOKEN', self.token)
+
+        # Log only the API category, never arguments, headers, response data or exception text.
+        category = url.split('?', 1)[0].split('/')[1]
+        if category == 'movies':
+            operation = url.split('/')[2]
+            if operation in ('popular', 'like', 'watch', 'unwatch', 'savets', 'description'):
+                category += '/' + operation
+        started = time.monotonic()
+        size = 0
+        result = 'failed'
+        try:
+            with self.opener.open(req, timeout=self.TIMEOUT) as response:
+                raw = response.read()
+                size = len(raw)
+                if response.headers.get('Set-Cookie'):
+                    with self.cache.atomic_write('cookies') as temp:
+                        if temp:
+                            self.cookies.save(temp, ignore_discard=True)
+                if response.headers.get('Content-Encoding') == 'gzip':
+                    raw = gzip.decompress(raw)
+                data = json.loads(raw)
+                result = 'API error' if isinstance(data, dict) and data.get('ok') == 0 else 'ok'
+                return data
+        except urllib.error.HTTPError as err:
+            result = 'HTTP {}'.format(err.code)
+            err.close()
+            if err.code in (408, 429) or 500 <= err.code < 600:
+                header = (err.headers or {}).get('Retry-After')
+                delay = retry_after(header) if header or err.code == 429 else 15
+                self.cache.set('retry_until', time.time() + delay)
+                raise TemporaryError() from None
+            if err.code == 401 and self.token:
+                token, self.token = self.token, None
+                session = self.cache.get('session')
+                # Another Kodi invocation may already have obtained a different token.
+                if isinstance(session, dict) and session.get('token') == token:
+                    self.cache.rm('session')
+            raise SoapException(result, err.code) from None
+        except (OSError, http.client.HTTPException, EOFError, zlib.error) as err:
+            reason = getattr(err, 'reason', err)
+            result = type(reason).__name__
+            if isinstance(reason, ssl.SSLCertVerificationError):
+                raise SoapException('TLS verification failed') from None
+            self.cache.set('retry_until', time.time() + 15)
+            raise TemporaryError() from None
+        except ValueError:
+            result = 'invalid JSON'
+            raise SoapException(result) from None
+        finally:
+            xbmc.log('Soap4.me {} {} {} bytes {} ms {}'.format(
+                req.get_method(), category, size, int((time.monotonic() - started) * 1000), result),
+                xbmc.LOGDEBUG if result == 'ok' else xbmc.LOGWARNING)
+
+    def catalog(self, url, ttl, stale_ttl=0, episodes=False):
+        movies = url.startswith('/movies/')
+
+        def valid(data):
+            if episodes:
+                return (isinstance(data, dict) and data.get('ok') != 0
+                        and isinstance(data.get('episodes'), list))
+            if not isinstance(data, list):
+                return False
+            if movies and data:
+                return any(isinstance(row, dict) and str(row.get('id')).isdigit() for row in data)
+            return True
+
+        cached = self.cache.get(url) if ttl else None
+        now = time.time()
+        if (isinstance(cached, dict) and isinstance(cached.get('at'), (float, int))
+                and valid(cached.get('data')) and 0 <= now - cached['at'] < max(ttl, stale_ttl)):
+            if now - cached['at'] < ttl:
+                xbmc.log('Soap4.me cache hit ' + url.split('/')[1], xbmc.LOGDEBUG)
+                return cached
+        else:
+            cached = None
+
+        xbmc.log('Soap4.me cache miss ' + url.split('/')[1], xbmc.LOGDEBUG)
+        try:
+            data = self.request(url)
+        except TemporaryError:
+            if not cached:
+                raise
+            xbmc.log('Soap4.me using stale catalog', xbmc.LOGWARNING)
+            return cached
+        except SoapException as err:
+            if err.code == 404 and not movies:
+                return {'at': now, 'data': {'episodes': []} if episodes else []}
+            raise
+
+        if not valid(data):
+            xbmc.log('Soap4.me invalid catalog', xbmc.LOGWARNING)
+            raise SoapException('Invalid catalog')
+        entry = {'at': now, 'data': data}
+        if ttl:
+            self.cache.set(url, entry)
+        return entry
 
 
 to_int = lambda s: int(s) if s != '' else 0
 
 
-class KodiConfig(object):
-    @classmethod
-    def soap_get_auth(cls):
-
-        return {
-            'token': __addon__.getSetting('_token'),
-            'token_sid': __addon__.getSetting('_token_sid'),
-            'token_till': to_int(__addon__.getSetting('_token_till')),
-            'token_valid': to_int(__addon__.getSetting('_token_valid')),
-            'token_check': to_int(__addon__.getSetting('_token_check')),
-            'message_till_days': to_int(__addon__.getSetting('_message_till_days'))
-        }
-
-    @classmethod
-    def soap_set_auth(cls, params):
-        __addon__.setSetting('_token', params.get('token', ''))
-        __addon__.setSetting('_token_till', str(params.get('till', 0)))
-        __addon__.setSetting('_token_sid', str(params.get('sid', '')))
-        __addon__.setSetting('_message_till_days', '')
-        cls.soap_set_token_valid()
-
-    @classmethod
-    def soap_set_token_valid(cls):
-        __addon__.setSetting('_token_valid', str(int(time.time()) + 86400 * 7))
-
-    @classmethod
-    def soap_set_token_check(cls):
-        __addon__.setSetting('_token_check', str(int(time.time()) + 600))
-
-    @classmethod
-    def message_till_days(cls):
-        mtd = __addon__.getSetting('_message_till_days')
-        if mtd == '' or int(mtd) < time.time():
-            __addon__.setSetting('_message_till_days', str(int(time.time()) + 43200))
-            till = to_int(__addon__.getSetting('_token_till'))
-            if till != 0:
-                message_ok(l.days_left.format(int(till - time.time()) / 86400))
-
-    @classmethod
-    def kodi_get_auth(cls):
-        username = __addon__.getSetting('username')
-        password = __addon__.getSetting('password')
-
-        while len(username) == 0 or len(password) == 0:
+class KodiConfig:
+    @staticmethod
+    def kodi_get_auth():
+        if not __addon__.getSetting('username') or not __addon__.getSetting('password'):
             __addon__.openSettings()
-            username = __addon__.getSetting('username')
-            password = __addon__.getSetting('password')
-
-        return {
-            'login': username,
-            'password': password
-        }
+        return {'login': __addon__.getSetting('username'), 'password': __addon__.getSetting('password')}
 
 
 class SoapConfig(object):
@@ -628,61 +667,86 @@ class SoapConfig(object):
             return l.translated
 
 
-class SoapAuth(object):
+class SoapAuth:
     AUTH_URL = '/auth/'
     CHECK_URL = '/auth/check/'
+    LOGIN_COOLDOWN = 60
 
     def __init__(self, client):
         self.client = client
-        self.is_auth = False
-
-    def login(self):
-        self.client.set_token(None)
-        data = self.client.request(self.AUTH_URL, KodiConfig.kodi_get_auth())
-
-        if not isinstance(data, dict) or data.get('ok') != 1:
-            message_error(l.error_cred)
-            return False
-
-        KodiConfig.soap_set_auth(data)
-        return True
+        self.cache = client.cache
 
     def check(self):
-        params = KodiConfig.soap_get_auth()
-
-        if params['token'] == '':
+        session = self.cache.get('session')
+        now = time.time()
+        if (not isinstance(session, dict) or not isinstance(session.get('token'), str)
+                or not session['token'] or not all(isinstance(session.get(k), (int, float))
+                                                 for k in ('valid', 'till', 'check'))):
             return False
-
-        if params['token_valid'] < time.time():
+        if session['valid'] <= now or (session['till'] and session['till'] <= now):
             return False
-
-        if params['token_till'] + 10 < time.time():
-            return False
-
-        self.client.set_token(params['token'])
-
-        if params['token_check'] > time.time():
+        try:
+            self.client.cookies.load(ignore_discard=True)
+        except (OSError, ValueError):
+            pass
+        self.client.token = session['token']
+        if session['check'] > now:
             return True
 
-        data = self.client.request(self.CHECK_URL)
-        if isinstance(data, dict) and data.get('loged') == 1:
-            KodiConfig.soap_set_token_check()
+        try:
+            data = self.client.request(self.CHECK_URL)
+        except TemporaryError:
+            # Existing, unexpired session: allow cached navigation only.
+            self.client.offline = True
             return True
-
-        return False
-
-    def auth(self):
-        if not self.check():
-            if not self.login():
+        except SoapException as err:
+            if err.code in (401, 403):
                 return False
-
-        params = KodiConfig.soap_get_auth()
-        if not params['token']:
-            message_error(l.error_auth)
+            raise SoapException('Session check failed') from None
+        logged = data.get('loged', data.get('logged')) if isinstance(data, dict) else None
+        if logged not in (0, 1):
+            raise SoapException('Invalid session check')
+        if not logged:
             return False
+        session['check'] = now + 600
+        self.cache.set('session', session)
+        return True
 
-        self.client.set_token(params['token'])
-        self.is_auth = True
+    def auth(self, credentials):
+        if not all(credentials.values()):
+            return False
+        if self.check():
+            return True
+        self.client.token = None
+        until = self.cache.get('login_retry_until')
+        if isinstance(until, (int, float)) and until > time.time():
+            return False
+        self.cache.rm('session')
+        self.client.cookies.clear()
+        self.cache.rm('cookies')
+        try:
+            data = self.client.request(self.AUTH_URL, credentials)
+        except SoapException as err:
+            if err.code not in (401, 403):
+                raise
+            data = None
+        if (not isinstance(data, dict) or data.get('ok') != 1
+                or not isinstance(data.get('token'), str) or not data['token']):
+            self.cache.set('login_retry_until', time.time() + self.LOGIN_COOLDOWN)
+            return False
+        self.cache.rm('login_retry_until')
+        self.client.token = data['token']
+        now = time.time()
+        self.cache.set('session', dict(token=self.client.token, till=int(data.get('till') or 0),
+                                       valid=now + 7 * 86400, check=now + 600))
+        return True
+
+    def message_till_days(self):
+        session = self.cache.get('session') or {}
+        now = time.time()
+        if session.get('till') and (self.cache.get('notified') or 0) + 43200 < now:
+            self.cache.set('notified', now)
+            message_ok(l.days_left.format(int((session['till'] - now) / 86400)))
 
 
 def _color(color, text):
@@ -1025,7 +1089,9 @@ def _movie_runtime_seconds(value):
     if isinstance(value, bool) or value is None:
         return 0
     if isinstance(value, (int, float)):
-        return max(0, int(value))
+        if str(value).strip().isdigit():
+            return int(value)
+        raise ValueError
     if not isinstance(value, str):
         return 0
 
@@ -1182,22 +1248,20 @@ class SoapApi(object):
         
     }
 
-    class EMPTY_RESULT(object):
-        pass
-
     def __init__(self):
-        self.client = SoapHttpClient()
+        credentials = KodiConfig.kodi_get_auth()
+        self.client = SoapHttpClient(credentials['login'])
         self.auth = SoapAuth(self.client)
         self.config = SoapConfig()
-
-        self.auth.auth()
+        self._forbidden_saves = set()
+        self.auth.auth(credentials)
 
     @property
     def is_auth(self):
-        return self.auth.is_auth
+        return bool(self.client.token)
 
     def main(self):
-        KodiConfig.message_till_days()
+        self.auth.message_till_days()
 
         return [
             MenuRow({'page': 'My', 'param': 'my'}, l.my_shows, is_folder=True),
@@ -1215,38 +1279,57 @@ class SoapApi(object):
             MenuRow({'page': 'MovieList', 'param': 'all'}, l.all_movies, is_folder=True)
         ]
 
-    def _movie_request(self, operation, url, params=None, use_cache=False):
-        try:
-            return self.client.request(url, params, use_cache=use_cache)
-        except Exception as err:
-            xbmc.log('Soap4.me movie API failure ({0}, {1}): {2}'.format(operation, url, err), xbmc.LOGERROR)
-            raise
+    MOVIE_TTL = 3600
+    MOVIE_STALE_TTL = 86400
+    PAGE_SIZE = 100
 
-    def get_movies(self, kind):
+    def _movie_changes(self):
+        # Each field expires independently. A later fetch of either list wins for that list.
+        changes = self.client.cache.get('movie_changes')
+        cutoff = time.time() - self.MOVIE_STALE_TTL
+        if not isinstance(changes, dict):
+            return {}
+        return {key: change for key, change in changes.items()
+                if isinstance(change, list) and len(change) == 2
+                and isinstance(change[0], (float, int)) and change[0] >= cutoff}
+
+    def get_movies(self, kind, offset=0):
         url = self.POPULAR_MOVIES_URL if kind == 'popular' else self.MOVIES_URL
         try:
-            data = self._movie_request('load catalog', url, use_cache=True)
-            if not isinstance(data, list):
-                raise SoapException('catalog response is not a list')
-        except Exception as err:
-            xbmc.log('Soap4.me movie API failure (validate catalog, {0}): {1}'.format(url, err), xbmc.LOGERROR)
+            catalog = self.client.catalog(url, self.MOVIE_TTL, self.MOVIE_STALE_TTL)
+        except SoapException:
             message_error(l.movie_catalog_error)
             return []
 
+        changes = self._movie_changes()
         movies = []
-        for row in data:
+        for row in catalog['data']:
             try:
                 movie = SoapMovie(row)
-                if kind != 'favorite' or row.get('liked'):
-                    movies.append(movie)
-            except Exception as err:
-                xbmc.log('Soap4.me movie catalog: skipped malformed item: {0}'.format(err), xbmc.LOGWARNING)
+            except (ValueError, KeyError, TypeError, OverflowError):
+                xbmc.log('Soap4.me skipped malformed movie', xbmc.LOGWARNING)
+                continue
+            for field in ('liked', 'watched'):
+                change = changes.get('{}_{}'.format(movie.mid, field))
+                if change and change[0] >= catalog['at']:
+                    row[field] = change[1]
+                elif row.get(field) == '0':
+                    row[field] = False
+            if kind != 'favorite' or row.get('liked'):
+                movies.append(movie)
 
         if kind == 'latest':
             movies.sort(key=lambda movie: movie.mid, reverse=True)
         elif kind == 'all':
             movies.sort(key=lambda movie: movie.title().casefold())
-        return [movie.menu() for movie in movies]
+
+        offset = max(0, offset)
+        end = offset + self.PAGE_SIZE
+        rows = [movie.menu() for movie in movies[offset:end]]
+        if end < len(movies):
+            rows.append(MenuRow({'page': 'MovieList', 'param': kind, 'offset': str(end)},
+                                l.next_page, is_folder=True))
+        return rows
 
     def movie_action(self, mid, action):
         urls = {
@@ -1257,25 +1340,40 @@ class SoapApi(object):
         }
         url, params = urls[action]
         try:
-            data = self._movie_request(action, url.format(mid=mid), params)
-            self.client.clean(self.MOVIES_URL)
-            self.client.clean(self.POPULAR_MOVIES_URL)
-            return isinstance(data, dict) and data.get('ok', 0) == 1
-        except Exception:
+            data = self.client.request(url.format(mid=mid), params)
+        except SoapException:
+            return False
+        if not isinstance(data, dict) or data.get('ok') != 1:
             return False
 
-    def save_movie_position(self, mid, position):
-        try:
-            data = self._movie_request('save position', self.MOVIE_SAVE_POSITION_URL.format(mid=mid),
-                                       {'time': int(position)})
-            return isinstance(data, dict) and data.get('ok', 0) == 1
-        except Exception:
+        changes = self._movie_changes()
+        field = 'liked' if action in ('like', 'unlike') else 'watched'
+        changes['{}_{}'.format(mid, field)] = [time.time(), action in ('like', 'watch')]
+        self.client.cache.set('movie_changes', changes)
+        if action == 'watch':
+            self.client.cache.rm('pos_movie_{}'.format(mid))
+        return True
+
+    def _save_position(self, url, params):
+        # A 403 applies only to this item's savets endpoint for this invocation.
+        if url in self._forbidden_saves:
             return False
+        try:
+            data = self.client.request(url, params)
+        except SoapException as err:
+            if err.code == 403:
+                self._forbidden_saves.add(url)
+            return False
+        return isinstance(data, dict) and data.get('ok') == 1
+
+    def save_movie_position(self, mid, position):
+        return self._save_position(self.MOVIE_SAVE_POSITION_URL.format(mid=mid), {'time': int(position)})
 
     def play_movie(self, mid):
         try:
-            data = self._movie_request('load description', self.MOVIE_DESCRIPTION_URL.format(mid=mid))
-            if not isinstance(data, dict) or not isinstance(data.get('stream_url'), str) or not data['stream_url']:
+            data = self.client.request(self.MOVIE_DESCRIPTION_URL.format(mid=mid))
+            if (not isinstance(data, dict) or data.get('ok') == 0
+                    or not isinstance(data.get('stream_url'), str) or not data['stream_url']):
                 raise SoapException('stream_url is missing')
             try:
                 start_from = float(data.get('start_from') or 0)
@@ -1285,13 +1383,11 @@ class SoapApi(object):
             movie = SoapMovie(dict(data, id=mid))
             li = movie.playback_item()
             SoapVideo('movie_{0}'.format(mid), data['stream_url'], start_from, li,
-                      lambda: self.movie_action(mid, 'watch'),
-                      lambda pos: self.save_movie_position(mid, pos), resolved=True,
-                      periodic_remote_save=True, url_independent_monitor=True).play()
+                      lambda: data.get('watched') in (1, '1') or self.movie_action(mid, 'watch'),
+                      lambda pos: self.save_movie_position(mid, pos), self.client.cache, movie=True).play()
             return True
         except Exception as err:
-            xbmc.log('Soap4.me movie API failure (play movie, {0}): {1}'.format(
-                self.MOVIE_DESCRIPTION_URL.format(mid=mid), err), xbmc.LOGERROR)
+            xbmc.log('Soap4.me play movie failed: ' + type(err).__name__, xbmc.LOGERROR)
             message_error(l.movie_playback_error)
             xbmcplugin.setResolvedUrl(h, False, xbmcgui.ListItem())
             return False
@@ -1321,39 +1417,8 @@ class SoapApi(object):
         ]
 
     def get_list(self, sid, use_cache=True):
-        if sid in self.LISTS_URL:
-            url = self.LISTS_URL[sid]
-        else:
-            url = self.EPISODES_URL.format(sid)
-            
-        def _request():
-            try:
-                data = self.client.request(url, use_cache=use_cache)
-            except urllib.error.HTTPError as err:
-                if err.code == 404:
-                    return self.EMPTY_RESULT
-                raise
-
-            if isinstance(data, dict) \
-                    and data.get('ok', 'None') == 0 \
-                    and data.get('error', '') != '':
-                self.client.clean(url)
-                return []
-
-            return data
-
-        data = _request()
-        if not data:
-            self.auth.auth()
-            data = _request()
-            if not data:
-                self.client.clean(url)
-                raise Exception('Error with request')
-        
-        if data is self.EMPTY_RESULT:
-            return []
-
-        return data
+        url = self.LISTS_URL.get(sid, self.EPISODES_URL.format(sid))
+        return self.client.catalog(url, 300 if use_cache else 0, episodes=sid not in self.LISTS_URL)['data']
 
     def get_serials(self, type, filters=None):
         if filters is None:
@@ -1421,24 +1486,26 @@ class SoapApi(object):
 
         return result
 
-    def mark_watched(self, type, params):
-        data = self.client.request(self.WATCHING_URL[type]['watch'].format(**params), params)
-        xbmc.executebuiltin('Container.Refresh')
-        return isinstance(data, dict) and data.get('ok', 0) == 1
-
-    def mark_unwatched(self, type, params):
-        data = self.client.request(self.WATCHING_URL[type]['unwatch'].format(**params), params)
-        xbmc.executebuiltin('Container.Refresh')
-        return isinstance(data, dict) and data.get('ok', 0) == 1
+    def mark(self, kind, params, action, refresh=False):
+        data = self.client.request(self.WATCHING_URL[kind][action].format(**params), params)
+        if not isinstance(data, dict) or data.get('ok') != 1:
+            return False
+        self.client.cache.rm(self.EPISODES_URL.format(params['sid']))
+        for key in ('all', 'my', 'all_last', 'my_last', 'alive_for_me'):
+            self.client.cache.rm(self.LISTS_URL[key])
+        if refresh:
+            xbmc.executebuiltin('Container.Refresh')
+        return True
 
     def save_position(self, eid, position):
         params = {
             'eid': eid,
             'time': int(position)
         }
-        data = self.client.request(self.SAVE_POSITION_URL.format(eid=eid), params)
+        if not self._save_position(self.SAVE_POSITION_URL.format(eid=eid), params):
+            return False
         xbmc.executebuiltin('Container.Refresh')
-        return isinstance(data, dict) and data.get('ok', 0) == 1
+        return True
 
     def get_play(self, all_episodes, season, epnum, eid):
         ep_data, img = all_episodes.get_episode(season, epnum, eid)
@@ -1452,26 +1519,21 @@ class SoapApi(object):
             data['stream'],
             data['start_from'] or 0,
             li,
-            lambda : self.mark_watched('episode', {'sid': ep_data['sid'], 'season': season, 'episode': epnum}),
-            lambda pos: self.save_position(ep_data['eid'], pos)
+            lambda: self.mark('episode', {'sid': ep_data['sid'], 'season': season, 'episode': epnum},
+                              'watch', refresh=True),
+            lambda pos: self.save_position(ep_data['eid'], pos), self.client.cache
         )
         sv.play()
 
         return True
 
     def set_marker(self, sid, event):
-        params = {
-            'sid': sid
-        }
-        data = self.client.request(self.MARKER_URL[event].format(sid=sid), params)
-
-        if not isinstance(data, dict):
-            return False, 'Bad response'
-
-        if data.get('ok', 0) == 1:
-            return True, None
-
-        return False, data.get('msg')
+        data = self.client.request(self.MARKER_URL[event].format(sid=sid), {'sid': sid})
+        if not isinstance(data, dict) or data.get('ok') != 1:
+            return False
+        for key in ('all', 'my', 'my_last', 'alive_for_me'):
+            self.client.cache.rm(self.LISTS_URL[key])
+        return True
 
     def process(self, parts):
         if parts.page == 'Main' or parts.page is None:
@@ -1498,7 +1560,7 @@ class SoapApi(object):
         elif parts.page == 'Movies':
             return self.movies_menu()
         elif parts.page == 'MovieList':
-            return self.get_movies(parts.param)
+            return self.get_movies(parts.param, int(parts.offset or 0))
         elif parts.page == 'PlayMovie':
             self.play_movie(to_int(parts.mid))
             return None
@@ -1507,6 +1569,8 @@ class SoapApi(object):
             return self.get_serials(parts.sid)
         elif parts.page == 'Episodes':
             all_episodes = self.get_all_episodes(parts.sid)
+            if not all_episodes.count_seasons():
+                return []
 
             if parts.season is None:
                 if self.config.list_unwatched_season and all_episodes.count_unwatched_seasons() >= 1:
@@ -1547,15 +1611,17 @@ def kodi_draw_list(parts, rows):
         xbmcplugin.addDirectoryItem(*row.item(parts))
 
     xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_UNSORTED)
-    xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_LABEL)
-    xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_VIDEO_RATING)
-    xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_VIDEO_YEAR)
-    xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_DATE)
+    # Kodi sort methods only see this page and could move the navigation item.
+    if parts.page != 'MovieList' or not (parts.offset or any(row.is_folder for row in rows)):
+        xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_LABEL)
+        xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_VIDEO_RATING)
+        xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_VIDEO_YEAR)
+        xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_DATE)
     xbmcplugin.setContent(h, 'files')
-    xbmcplugin.endOfDirectory(h)
+    xbmcplugin.endOfDirectory(h, cacheToDisc=False)
 
 class KodiUrl(object):
-    __slots__ = ('page', 'param', 'sid', 'season', 'epnum', 'eid', 'mid')
+    __slots__ = ('page', 'param', 'sid', 'season', 'epnum', 'eid', 'mid', 'offset')
 
     def __init__(self, params):
         for key in self.__slots__:
@@ -1612,93 +1678,51 @@ def debug(func):
     return wrapper
 
 
-xbmc.log(repr(sys.argv))
+def run_action(api, action, param):
+    if action in ('watch', 'unwatch'):
+        return api.set_marker(int(param), action)
+    if action in ('mark_watched', 'mark_unwatched'):
+        params = dict(zip(('sid', 'season', 'episode'), map(to_int, param[1:].split('|'))))
+        kind = {'A': 'serial', 'S': 'season'}.get(param[0], 'episode')
+        return api.mark(kind, params, 'watch' if action == 'mark_watched' else 'unwatch')
+    return api.movie_action(int(param), action[len('movie_'):])
+
 
 @debug
 def addon_main():
-    parts = KodiUrl.init()
-    api = SoapApi()
-
-    if not api.is_auth:
-        rows = [("error", l.error_auth, "", None, True, False)]
-        kodi_draw_list([], rows)
+    action = sys.argv[1]
+    if action == 'clearcache':
+        clean_cache()
+        message_ok(l.done)
         return
 
-
-    rows = api.process(parts)
-
-    if rows is not None:
-        kodi_draw_list(parts, rows)
-
-if sys.argv[1] == 'clearcache':
-    clean_cache()
-    message_ok(l.done)
-    exit(0)
-
-if sys.argv[1] == 'watch' or sys.argv[1] == 'unwatch':
-    api = SoapApi()
-
-    if not api.is_auth:
-        message_error(l.error_auth)
-
-    sid =  to_int(sys.argv[2])
-    res, msg = api.set_marker(sid, sys.argv[1])
-    api.client.clean_all()
-    xbmc.executebuiltin('Container.Refresh')
-
-    if res:
-        message_ok(l.done)
-    else:
-        message_error(l.error_msg.format(msg))
-
-    exit(0)
-
-if sys.argv[1] == 'mark_watched' or sys.argv[1] == 'mark_unwatched':
-    api = SoapApi()
-
-    if not api.is_auth:
-        message_error(l.error_auth)
-
-    param = sys.argv[2]
-    
-    def parse(param):
-        return dict(list(zip(('sid', 'season', 'episode'), list(map(to_int, param.split('|'))))))
-
-    type = 'None'
-    params = parse(param[1:])
-    
-    
-    if param.startswith('A'):
-        type = 'serial'
-    elif param.startswith('S'):
-        type = 'season'
-    else:
-        type = 'episode'
-
-
-    
-    mark_fun = api.mark_watched if sys.argv[1] == 'mark_watched' else api.mark_unwatched
-    res = mark_fun(type, params)
-    
-    api.client.clean_all()
-    xbmc.executebuiltin('Container.Refresh')
-
-    if res:
-        message_ok(l.done)
-    else:
-        #message_error(l.error_msg.format(msg))
+    parts = None if action in ACTIONS else KodiUrl.init()
+    try:
+        api = SoapApi()
+        if not api.is_auth:
+            message_error(l.error_auth)
+        elif parts is None:
+            if run_action(api, action, sys.argv[2]):
+                xbmc.executebuiltin('Container.Refresh')
+                message_ok(l.done)
+            else:
+                message_error(l.error)
+            return
+        else:
+            rows = api.process(parts)
+            if rows is not None:
+                kodi_draw_list(parts, rows)
+            return
+    except (SoapException, OSError, ValueError) as err:
+        xbmc.log('Soap4.me operation failed: ' + type(err).__name__, xbmc.LOGERROR)
         message_error(l.error)
 
-    exit(0)
-
-if sys.argv[1] in ('movie_like', 'movie_unlike', 'movie_watch', 'movie_unwatch'):
-    api = SoapApi()
-    action = sys.argv[1][len('movie_'):]
-    result = api.is_auth and api.movie_action(to_int(sys.argv[2]), action)
-    xbmc.executebuiltin('Container.Refresh')
-    message_ok(l.done) if result else message_error(l.error)
-    exit(0)
+    if parts is not None:
+        if parts.page in ('Play', 'PlayMovie'):
+            xbmcplugin.setResolvedUrl(h, False, xbmcgui.ListItem())
+        else:
+            xbmcplugin.endOfDirectory(h, succeeded=False)
 
 
-
-addon_main()
+if __name__ == '__main__':
+    addon_main()

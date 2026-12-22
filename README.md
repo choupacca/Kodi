@@ -7,7 +7,12 @@ Kodi video add-on for TV shows and movies. Requires a Soap4.me account with an a
 
 Configure your login and password in the add-on settings. The cache and session changes on this branch are unreleased. The first run uses the configured credentials to start a new session. Old unscoped cache files and unsent local positions are ignored.
 
-See [API, кэш и проверка в Kodi](docs/api-cache.md) for sources, request counts, limitations and the manual test plan.
+## Documentation
+
+- [API methods, sources and authentication errors](docs/api.md)
+- [Cache and playback policy, request counts and manual Kodi checks](docs/api-cache.md)
+- [Project priorities](docs/roadmap.md)
+- [Development guidelines](AGENTS.md)
 
 ## Offline checks
 

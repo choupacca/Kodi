@@ -417,6 +417,25 @@ class AddonTests(unittest.TestCase):
         self.assertEqual(new.family.state['fid'], '8')
         self.assertEqual(self.paths(), ['/v2/family/'] * 3)
 
+    def test_clearcache_does_not_replace_a_held_lock(self):
+        second = addon.SoapCache('Bob')
+        second.set('pos_3', 300)
+        with self.cache.lock():
+            with patch.object(sys, 'argv', ['plugin://test/', 'clearcache']), patch.object(addon, 'message_error') as error:
+                addon.addon_main()
+            with self.assertRaises(addon.SoapException), addon.SoapCache('Alice').lock():
+                self.fail('second lock acquired while original lock is held')
+            error.assert_called_once()
+            self.assertEqual(self.cache.get('session')['token'], LOGIN['token'])
+            self.assertEqual(second.get('pos_3'), 300)
+        with patch.object(sys, 'argv', ['plugin://test/', 'clearcache']):
+            addon.addon_main()
+        self.assertIsNone(self.cache.get('session'))
+        self.assertIsNone(second.get('pos_3'))
+        with addon.SoapCache('Alice').lock():
+            with self.assertRaises(addon.SoapException), self.cache.lock():
+                self.fail('old and new cache handles must share a lock')
+
     def test_family_guards_concurrent_operations(self):
         self.responses.append(family(7))
         self.api.family.bind()

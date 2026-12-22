@@ -16,7 +16,7 @@ import http.client
 import email.utils
 import tempfile
 import zlib
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 
 __settings__ = xbmcaddon.Addon(id='plugin.video.soap4.me')
 
@@ -66,8 +66,22 @@ else:
 soappath = os.path.join(profile, "soap4me")
 
 def clean_cache():
-    if os.path.exists(soappath):
-        shutil.rmtree(soappath)
+    if os.path.isdir(soappath):
+        # Acquire all existing account locks before deleting anything. Never unlink
+        # a lock file, even when idle: another process may already have it open.
+        with ExitStack() as locks:
+            targets = []
+            for entry in list(os.scandir(soappath)):
+                if entry.is_dir(follow_symlinks=False) and re.fullmatch('[0-9a-f]{64}', entry.name):
+                    lock = locks.enter_context(SoapCache.lock_dir(entry.path))
+                    targets.extend(item for item in os.scandir(entry.path) if item.path != lock)
+                else:
+                    targets.append(entry)
+            for item in targets:
+                if item.is_dir(follow_symlinks=False):
+                    shutil.rmtree(item.path)
+                else:
+                    os.remove(item.path)
     __addon__.setSetting('_token', '0')
     __addon__.setSetting('_token_sid', '0')
     __addon__.setSetting('_token_valid', '0')
@@ -401,10 +415,15 @@ class SoapCache:
             self.path = os.path.join(self.path, 'profile-' + fid)
         os.makedirs(self.path, mode=0o700, exist_ok=True)
 
-    @contextmanager
     def lock(self):
+        return self.lock_dir(self.path)
+
+    @staticmethod
+    @contextmanager
+    def lock_dir(path):
         # OS locks are released on close, including after an interrupted Kodi invocation.
-        with open(self.filename('session.lock'), 'a+b') as handle:
+        filename = os.path.join(path, hashlib.sha256(b'session.lock').hexdigest())
+        with open(filename, 'a+b') as handle:
             try:
                 if os.name == 'nt':
                     import msvcrt
@@ -415,7 +434,7 @@ class SoapCache:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except (OSError, ImportError):
                 raise SoapException('Session busy') from None
-            yield
+            yield filename
 
     def filename(self, key):
         return os.path.join(self.path, hashlib.sha256(key.encode('utf-8')).hexdigest())
@@ -1908,8 +1927,11 @@ def run_action(api, action, param):
 def addon_main():
     action = sys.argv[1]
     if action == 'clearcache':
-        clean_cache()
-        message_ok(l.done)
+        try:
+            clean_cache()
+            message_ok(l.done)
+        except (SoapException, OSError):
+            message_error(l.error)
         return
 
     parts = None if action in ACTIONS else KodiUrl.init()

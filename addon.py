@@ -9,6 +9,8 @@ import re
 import resources.lib.localization as l
 
 import ssl
+import math
+import uuid
 import http.client
 import email.utils
 import tempfile
@@ -112,17 +114,34 @@ class SoapPlayer(xbmc.Player):
         self.end_callback = None
         self.stop_callback = None
         self.ontime_callback = None
-        self.save_final_before_watched = False
-        self.inclusive_watched_threshold = False
+        self.movie_url = None
+        self.finalized = False
 
-    def set_callback(self, play_callback, end_callback=None, stop_callback=None, ontime_callback=None,
-                     save_final_before_watched=False, inclusive_watched_threshold=False):
+    def set_callback(self, play_callback, end_callback, stop_callback, ontime_callback):
         self.play_callback = play_callback
         self.end_callback = end_callback
         self.stop_callback = stop_callback
         self.ontime_callback = ontime_callback
-        self.save_final_before_watched = save_final_before_watched
-        self.inclusive_watched_threshold = inclusive_watched_threshold
+
+    def bind_movie(self, url, item):
+        self.movie_url = url.split('|', 1)[0]
+        self.play_id = uuid.uuid4().hex
+        item.setProperty('soap4me.play_id', self.play_id)
+
+    def playing_movie(self):
+        if self.finalized or not self.isPlaying():
+            return False
+        try:
+            # Kodi may resolve a redirect. Prefer our item marker when available.
+            play_id = self.getPlayingItem().getProperty('soap4me.play_id')
+            if play_id:
+                return play_id == self.play_id
+        except (AttributeError, RuntimeError):
+            pass
+        try:
+            return self.getPlayingFile().split('|', 1)[0] == self.movie_url
+        except RuntimeError:
+            return False
 
     def _finished(self):
         if not self.watched_time or not self.total_time or self.end_callback is None:
@@ -130,20 +149,25 @@ class SoapPlayer(xbmc.Player):
         if self.watched_time <= 0 or self.total_time <= 0:
             return False
         progress = self.watched_time / self.total_time
-        return progress >= 0.9 if self.inclusive_watched_threshold else progress > 0.9
+        return progress >= 0.9 if self.movie_url else progress > 0.9
 
     def _finalize(self):
+        if self.movie_url:
+            if self.finalized or not self.is_start:
+                return
+            self.finalized = True
         finished = self._finished()
         if self.watched_time and self.stop_callback is not None \
-                and (self.save_final_before_watched or not finished):
+                and (self.movie_url or not finished):
             self.stop_callback(self.watched_time)
         if finished:
             self.end_callback()
 
     def onPlayBackStarted(self):
         """Will be called when xbmc starts playing a file."""
-        self.is_start = True
-        self.play_callback(self)
+        if not self.movie_url or self.playing_movie():
+            self.is_start = True
+            self.play_callback(self)
         return super(SoapPlayer, self).onPlayBackStarted()
 
     def onPlayBackEnded(self):
@@ -161,7 +185,11 @@ class SoapPlayer(xbmc.Player):
 
     def onPlayBackPaused(self):
         """Will be called when user pauses a playing file."""
-        if self.watched_time:
+        if self.movie_url:
+            if not self.playing_movie():
+                return
+            self.update_time()
+        if self.watched_time and not self.finalized:
             self.stop_callback(self.watched_time)
         return super(SoapPlayer, self).onPlayBackPaused()
 
@@ -174,50 +202,92 @@ class SoapPlayer(xbmc.Player):
         return not self.is_start or (self.isPlaying() and url in self.getPlayingFile())
 
     def update_time(self):
+        if self.movie_url:
+            if not self.playing_movie():
+                return
+            self.is_start = True
         try:
-            self.watched_time = self.getTime()
-            self.total_time = self.getTotalTime()
-
-            if self.ontime_callback is not None:
-                self.ontime_callback(self.watched_time)
-        except:
-            pass
+            pos = self.getTime()
+        except RuntimeError:
+            return
+        try:
+            total = self.getTotalTime()
+        except RuntimeError:
+            total = self.total_time
+        if self.movie_url and (not math.isfinite(pos) or pos <= 0):
+            return
+        self.watched_time = pos
+        self.total_time = total
+        self.ontime_callback(pos)
 
 
 class SoapVideo(object):
-    SAVE_INTERVAL = 30
+    SAVE_INTERVAL = 120
+    LOCAL_INTERVAL = 15
 
-    def __init__(self, eid, url, start_from, li, cb_watched, cb_save_pos, cache, resolved=False,
-                 periodic_remote_save=False, url_independent_monitor=False):
+    def __init__(self, eid, url, start_from, li, cb_watched, cb_save_pos, cache, movie=False):
         self.eid = eid
         self.li = li
         self.url = url
         self.start_from = start_from
         self.cb_watched = cb_watched
-        self.cp_save_pos = cb_save_pos
-        self.resolved = resolved
-        self.periodic_remote_save = periodic_remote_save
-        self.url_independent_monitor = url_independent_monitor
-        self.last_saved_at = 0
+        self.cb_save_pos = cb_save_pos
+        self.movie = movie
         self.cache = cache
+        self.pos_key = 'pos_{}'.format(eid)
+        self.last_saved = None
+        self.last_attempt = None
+        self.last_local_at = self.last_saved_at = time.monotonic()
+        self.last_local = None
 
-    def set_pos(self, position):
-        self.cache.set("pos_{0}".format(self.eid), "{0}".format(position))
+    def save(self, pos):
+        if not self.movie:
+            self.cache.set(self.pos_key, pos)
+            self.cb_save_pos(pos)
+            return
+        seconds = int(pos)
+        if seconds <= 0:
+            return
+        if seconds == self.last_saved:
+            if self.last_local != seconds:
+                self.cache.rm(self.pos_key)
+                self.last_local = seconds
+            return
+        if seconds == self.last_attempt and time.monotonic() - self.last_saved_at < self.LOCAL_INTERVAL:
+            return
+        self.cache.set(self.pos_key, seconds)
+        self.last_attempt = self.last_local = seconds
+        self.last_local_at = self.last_saved_at = time.monotonic()
+        if self.cb_save_pos(seconds):
+            self.last_saved = seconds
+            self.cache.rm(self.pos_key)
 
-    def rm_pos(self):
-        self.cache.set("pos_{0}".format(self.eid), "")
+    def tick(self, pos):
+        if not self.movie:
+            self.cache.set(self.pos_key, pos)
+            return
+        now = time.monotonic()
+        seconds = int(pos)
+        if seconds <= 0:
+            return
+        if seconds == self.last_saved or now - self.last_saved_at >= self.SAVE_INTERVAL:
+            self.save(pos)
+        elif seconds != self.last_local and now - self.last_local_at >= self.LOCAL_INTERVAL:
+            self.cache.set(self.pos_key, seconds)
+            self.last_local = seconds
+            self.last_local_at = now
 
     def get_pos(self):
-        pos = self.cache.get("pos_{0}".format(self.eid))
-
-        if not pos:
-            pos = 0
+        local = self.cache.get(self.pos_key)
         try:
-            pos = max(float(pos), float(self.start_from))
-        except (TypeError, ValueError):
-            pos = 0
-
-        if pos < 10:
+            # Only unsent movie progress is kept locally, including a seek backwards.
+            if self.movie:
+                pos = float(local or self.start_from)
+            else:
+                pos = max(float(local or 0), float(self.start_from))
+        except (ValueError, TypeError, OverflowError):
+            return 0
+        if not math.isfinite(pos) or pos < 10:
             return 0
 
         dialog = xbmcgui.Dialog()
@@ -234,6 +304,8 @@ class SoapVideo(object):
         pos = self.get_pos()
 
         if pos < 0:  # cancel
+            if self.movie:
+                xbmcplugin.setResolvedUrl(h, False, self.li)
             return
 
         p = SoapPlayer()
@@ -242,7 +314,8 @@ class SoapVideo(object):
         def watched_cb():
             if not watched_sent[0]:
                 watched_sent[0] = True
-                self.rm_pos()
+                if not self.movie:
+                    self.cache.rm(self.pos_key)
                 self.cb_watched()
 
         def play_callback(player):
@@ -281,52 +354,32 @@ class SoapVideo(object):
                 if subtitle == 3:
                     player.disableSubtitles()
 
-        def stop_cb(pos):
-            self.set_pos(pos)
-            self.cp_save_pos(pos)
-
-        def time_cb(pos):
-            self.set_pos(pos)
-            now = time.time()
-            if self.periodic_remote_save and pos > 0 and now - self.last_saved_at >= self.SAVE_INTERVAL:
-                self.cp_save_pos(pos)
-                self.last_saved_at = now
-
-        p.set_callback(
-            play_callback=play_callback,
-            end_callback=watched_cb,
-            stop_callback=stop_cb,
-            ontime_callback=time_cb,
-            save_final_before_watched=self.url_independent_monitor,
-            inclusive_watched_threshold=self.url_independent_monitor
-        )
-
+        p.set_callback(play_callback, watched_cb, self.save, self.tick)
         self.li.setProperty('StartOffset', str(pos))
-        if self.resolved:
+        monitor = xbmc.Monitor()
+        if self.movie:
+            p.bind_movie(self.url, self.li)
             self.li.setPath(self.url)
             xbmcplugin.setResolvedUrl(h, True, self.li)
+            deadline = time.monotonic() + 30
+            while not monitor.abortRequested() and not p.is_start and not p.playing_movie():
+                if time.monotonic() >= deadline:
+                    xbmc.log('Soap4.me movie playback start timeout', xbmc.LOGERROR)
+                    message_error(l.movie_playback_error)
+                    return
+                xbmc.sleep(250)
+            try:
+                while not monitor.abortRequested() and p.playing_movie():
+                    p.update_time()
+                    xbmc.sleep(1000)
+            finally:
+                # A stop callback may be late or absent when Kodi changes files.
+                p._finalize()
         else:
             p.play(self.url, self.li)
-
-        self.last_saved_at = time.time()
-        monitor = xbmc.Monitor()
-        if self.url_independent_monitor:
-            deadline = time.time() + 30
-            while not monitor.abortRequested and time.time() < deadline and not p.isPlaying():
-                xbmc.sleep(250)
-            if not p.isPlaying():
-                xbmc.log('Soap4.me movie playback failed to start within 30 seconds', xbmc.LOGERROR)
-                message_error(l.movie_playback_error)
-                return
-            while not monitor.abortRequested and p.isPlaying():
-                p.update_time()
-                xbmc.sleep(1000)
-        else:
             xbmc.sleep(1000)
-            while p.is_soap_play(self.url) and not monitor.abortRequested:
+            while p.is_soap_play(self.url) and not monitor.abortRequested():
                 xbmc.sleep(1000)
-
-        return
 
 
 class SoapCache:
@@ -1282,8 +1335,7 @@ class SoapApi(object):
             li = movie.playback_item()
             SoapVideo('movie_{0}'.format(mid), data['stream_url'], start_from, li,
                       lambda: self.movie_action(mid, 'watch'),
-                      lambda pos: self.save_movie_position(mid, pos), self.client.cache, resolved=True,
-                      periodic_remote_save=True, url_independent_monitor=True).play()
+                      lambda pos: self.save_movie_position(mid, pos), self.client.cache, movie=True).play()
             return True
         except Exception as err:
             xbmc.log('Soap4.me play movie failed: ' + type(err).__name__, xbmc.LOGERROR)

@@ -641,6 +641,7 @@ class KodiConfig:
 
 class SoapConfig(object):
     def __init__(self):
+        self.russian_titles = __addon__.getSetting('movie_title_language') == '1'
         self.quality = to_int(__addon__.getSetting('quality')) # 0 all, 1 SD, 2 720p, 3 FullHD, 4 4K
         self.translate = to_int(__addon__.getSetting('translate')) # 0 all, 1 subs, 2 voice
         self.audio =  to_int(__addon__.getSetting('audio')) == 1 # 0 all, 1 rus 2 orig
@@ -812,7 +813,7 @@ class MenuRow(object):
     __slots__ = ('link', 'title', 'description', 'img', 'is_folder', 'is_watched', 'is_finished', 'meta', 'context', 'ratings')
 
     def __init__(self, link, title, description='', img=None,
-                 is_folder=False, is_watched=False, is_finished=False, meta=None, context=None, ratings=None):
+                 is_folder=False, is_watched=None, is_finished=False, meta=None, context=None, ratings=None):
         self.link = link
         self.title = title
         self.description = description
@@ -835,8 +836,8 @@ class MenuRow(object):
         li.setArt({'icon':str(self.img)})
         li.setArt({'thumb':str(self.img)})
 
-        if self.is_watched:
-            info["playcount"] = 10
+        if self.is_watched is not None:
+            info['playcount'] = int(bool(self.is_watched))
 
         if self.meta and isinstance(self.meta, dict):
             info.update(self.meta)
@@ -1180,15 +1181,20 @@ def set_movie_ratings(item, ratings):
 
 
 class SoapMovie(object):
-    def __init__(self, data):
+    def __init__(self, data, russian_titles=False):
         if not isinstance(data, dict):
             raise ValueError('movie is not an object')
         self.data = data
         self.mid = int(data['id'])
+        self.russian_titles = russian_titles
 
     def title(self):
-        return (_movie_text(self.data.get('title_ru')) or _movie_text(self.data.get('title'))
-                or _movie_text(self.data.get('title_original')) or str(self.mid))
+        order = ('title_ru', 'title', 'title_original') if self.russian_titles else ('title', 'title_original', 'title_ru')
+        for field in order:
+            value = self.data.get(field)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return str(self.mid)
 
     def ratings(self):
         values = {source: catalog.rating(self.data.get(source + '_rating'))
@@ -1212,6 +1218,9 @@ class SoapMovie(object):
             'genre': ', '.join(catalog.topics(self.data)),
             'country': _movie_text(self.data.get('countries'))
         }
+        watched = catalog.flag(self.data.get('watched'))
+        if watched is not None:
+            metadata['playcount'] = int(watched)
 
         optional = {
             'originaltitle': original if original != title else '',
@@ -1250,7 +1259,7 @@ class SoapMovie(object):
         return MenuRow(
             {'page': 'PlayMovie', 'mid': str(self.mid)}, title,
             self.plot(), img=self.poster(),
-            is_folder=False, is_watched=bool(self.data.get('watched')),
+            is_folder=False, is_watched=catalog.flag(self.data.get('watched')),
             meta=self.metadata(), context=self.context(), ratings=self.ratings()
         )
 
@@ -1552,7 +1561,7 @@ class SoapApi(object):
         movies = []
         for row in snapshot['data']:
             try:
-                movie = SoapMovie(row)
+                movie = SoapMovie(row, self.config.russian_titles)
             except (ValueError, KeyError, TypeError, OverflowError):
                 xbmc.log('Soap4.me skipped malformed movie', xbmc.LOGWARNING)
                 continue
@@ -1643,7 +1652,7 @@ class SoapApi(object):
                 start_from = max(0, start_from)
             except (TypeError, ValueError):
                 start_from = 0
-            movie = SoapMovie(dict(data, id=mid))
+            movie = SoapMovie(dict(data, id=mid), self.config.russian_titles)
             li = movie.playback_item()
             SoapVideo('movie_{0}'.format(mid), data['stream_url'], start_from, li,
                       lambda: data.get('watched') in (1, '1') or self.movie_action(mid, 'watch'),

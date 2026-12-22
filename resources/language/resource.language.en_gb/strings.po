@@ -36,6 +36,22 @@ msgctxt "#30013"
 msgid "Family profiles"
 msgstr ""
 
+msgctxt "#30014"
+msgid "Movies"
+msgstr ""
+
+msgctxt "#30015"
+msgid "Movie title language"
+msgstr ""
+
+msgctxt "#30016"
+msgid "English"
+msgstr ""
+
+msgctxt "#30017"
+msgid "Russian"
+msgstr ""
+
 msgctxt "#30020"
 msgid "Episode list"
 msgstr ""
@@ -314,11 +330,11 @@ msgid "Year through"
 msgstr ""
 
 msgctxt "#32306"
-msgid "IMDb \u2265"
+msgid "IMDb ≥"
 msgstr ""
 
 msgctxt "#32307"
-msgid "Kinopoisk \u2265"
+msgid "Kinopoisk ≥"
 msgstr ""
 
 msgctxt "#32308"
@@ -342,7 +358,7 @@ msgid "Sort by"
 msgstr ""
 
 msgctxt "#32313"
-msgid "Title (A\u2013Z)"
+msgid "Title (A–Z)"
 msgstr ""
 
 msgctxt "#32314"
@@ -386,7 +402,7 @@ msgid "No profile"
 msgstr ""
 
 msgctxt "#32402"
-msgid "Profile \u00b7 {0}"
+msgid "Profile · {0}"
 msgstr ""
 
 msgctxt "#32403"

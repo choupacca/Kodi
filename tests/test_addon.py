@@ -95,6 +95,7 @@ class AddonTests(unittest.TestCase):
         return [r.selector for r in self.requests]
 
     def test_shared_catalog_ttl_and_popular(self):
+        self.api.config.russian_titles = True
         self.responses.extend([[MOVIE], [], {'loged': 1}, []])
         self.assertEqual(self.api.get_movies('all')[0].title, 'Фильм')
         self.now += 301
@@ -178,6 +179,52 @@ class AddonTests(unittest.TestCase):
         self.assertEqual(len(favorites), 100)
         self.assertEqual(favorites[0].link['mid'], '5050')
         self.assertEqual(self.paths(), ['/v2/movies/'])
+
+    def test_movie_language_changes_all_lists_sort_and_playback_but_not_search(self):
+        rows = [dict(MOVIE, title='Zulu', title_original='Zorro', title_ru='Альфа', liked=1),
+                dict(MOVIE, id=43, title='Alpha', title_ru='Яблоко', liked=1)]
+        detail = dict(rows[0], stream_url='https://example.invalid/video')
+        self.responses.extend([rows, rows, detail, detail])
+        for setting, expected in (('0', ['Alpha', 'Zulu']), ('1', ['Альфа', 'Яблоко'])):
+            self.credentials['movie_title_language'] = setting
+            api = addon.SoapApi()
+            for kind in ('all', 'latest', 'popular', 'favorite'):
+                result = api.get_movies(kind, options={'sort': 'title'})[1:]
+                self.assertEqual([row.title for row in result], expected)
+                self.assertEqual([row.meta['title'] for row in result], expected)
+            result = api.get_movies('all', options={'query': 'zorro альфа zulu'})[1]
+            self.assertEqual(result.meta['originaltitle'], 'Zorro')
+            with patch.object(addon.SoapVideo, 'play'):
+                self.assertTrue(api.play_movie(42))
+                addon.xbmcgui.ListItem.assert_called_with(label=result.title)
+        self.assertEqual(self.paths(), ['/v2/movies/', '/v2/movies/popular/'] +
+                         ['/v2/movies/description/42/'] * 2)
+
+    def test_title_fallback_and_binary_personal_playcount(self):
+        self.assertEqual(addon.SoapMovie(MOVIE).title(), 'Movie')
+        self.assertEqual(addon.SoapMovie(dict(MOVIE, title=' ', title_original='Roma')).title(), 'Roma')
+        self.assertEqual(addon.SoapMovie(dict(MOVIE, title_ru=None), True).title(), 'Movie')
+        self.assertEqual(addon.SoapMovie(dict(MOVIE, title=None)).title(), 'Фильм')
+        for flag, count in (('0', 0), (False, 0), ('1', 1), (True, 1)):
+            movie = addon.SoapMovie(dict(MOVIE, watched=flag, count=900, playcount=50))
+            self.assertEqual(movie.metadata()['playcount'], count)
+            for row in (movie.menu(), addon.MenuRow({}, 'Episode', is_watched=bool(count))):
+                item = row.item(addon.KodiUrl({}))[2]
+                self.assertEqual(item.setInfo.call_args.kwargs['infoLabels']['playcount'], count)
+        self.assertNotIn('playcount', addon.SoapMovie({'id': 42, 'count': 12}).metadata())
+
+    def test_localized_movie_options_and_profile_separator(self):
+        settings_xml = ET.parse('resources/settings.xml')
+        language = settings_xml.find(".//setting[@id='movie_title_language']")
+        self.assertEqual(language.get('default'), '0')
+        self.assertEqual(language.get('lvalues'), '30016|30017')
+        for path in Path('resources/language').glob('*/strings.po'):
+            po = path.read_text()
+            self.assertNotRegex(po, r'\\[uUx][a-fA-F0-9]+')
+            self.assertIn('msgid "Profile · {0}"', po)
+            for key in ('30014', '30015', '30016', '30017'):
+                self.assertIn('msgctxt "#' + key + '"', po)
+
 
     def test_title_search_normalizes_words_and_punctuation(self):
         self.responses.append([dict(MOVIE, title_ru='Ёлки — «Новый год»', title="New Year's Eve",

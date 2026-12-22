@@ -284,3 +284,91 @@ msgstr "Не удалось воспроизвести фильм"
 msgctxt "#32057"
 msgid "Next page"
 msgstr "Следующая страница"
+
+msgctxt "#32300"
+msgid "Search, filters and sorting"
+msgstr "Поиск, фильтры и сортировка"
+
+msgctxt "#32301"
+msgid "Search by title"
+msgstr "Поиск по названию"
+
+msgctxt "#32302"
+msgid "Genre or topic"
+msgstr "Жанр или тема"
+
+msgctxt "#32303"
+msgid "Franchise"
+msgstr "Франшиза"
+
+msgctxt "#32304"
+msgid "Year from"
+msgstr "Год от"
+
+msgctxt "#32305"
+msgid "Year through"
+msgstr "Год до"
+
+msgctxt "#32306"
+msgid "IMDb \u2265"
+msgstr "IMDb ≥"
+
+msgctxt "#32307"
+msgid "Kinopoisk \u2265"
+msgstr "Кинопоиск ≥"
+
+msgctxt "#32308"
+msgid "4K only"
+msgstr "Только 4K"
+
+msgctxt "#32309"
+msgid "Watch status"
+msgstr "Статус просмотра"
+
+msgctxt "#32310"
+msgid "Watched"
+msgstr "Просмотренные"
+
+msgctxt "#32311"
+msgid "Unwatched"
+msgstr "Непросмотренные"
+
+msgctxt "#32312"
+msgid "Sort by"
+msgstr "Сортировка"
+
+msgctxt "#32313"
+msgid "Title (A\u2013Z)"
+msgstr "По названию (А–Я)"
+
+msgctxt "#32314"
+msgid "Year (newest first)"
+msgstr "По году (сначала новые)"
+
+msgctxt "#32315"
+msgid "IMDb (highest first)"
+msgstr "По IMDb (сначала высокий)"
+
+msgctxt "#32316"
+msgid "Kinopoisk (highest first)"
+msgstr "По Кинопоиску (сначала высокий)"
+
+msgctxt "#32317"
+msgid "Default order"
+msgstr "Исходный порядок"
+
+msgctxt "#32318"
+msgid "Any"
+msgstr "Любой вариант"
+
+msgctxt "#32319"
+msgid "Show movies"
+msgstr "Показать фильмы"
+
+msgctxt "#32320"
+msgid "Reset search, filters and sorting"
+msgstr "Сбросить поиск, фильтры и сортировку"
+
+msgctxt "#32321"
+msgid "No matches"
+msgstr "Ничего не найдено"

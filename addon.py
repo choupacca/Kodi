@@ -7,6 +7,7 @@ import urllib.request, urllib.parse, urllib.error, os, sys
 import datetime as dt
 import re
 import resources.lib.localization as l
+from resources.lib import catalog
 
 import ssl
 import math
@@ -759,10 +760,10 @@ if (xbmc.__version__ < '2.24.0') or (xbmc.getSkinDir() != 'skin.estuary'):
     _light = lambda text: text
 
 class MenuRow(object):
-    __slots__ = ('link', 'title', 'description', 'img', 'is_folder', 'is_watched', 'is_finished', 'meta', 'context')
+    __slots__ = ('link', 'title', 'description', 'img', 'is_folder', 'is_watched', 'is_finished', 'meta', 'context', 'ratings')
 
     def __init__(self, link, title, description='', img=None,
-                 is_folder=False, is_watched=False, is_finished=False, meta=None, context=None):
+                 is_folder=False, is_watched=False, is_finished=False, meta=None, context=None, ratings=None):
         self.link = link
         self.title = title
         self.description = description
@@ -771,7 +772,8 @@ class MenuRow(object):
         self.is_watched = is_watched
         self.is_finished = is_finished
         self.meta = meta
-        self.context=context
+        self.context = context
+        self.ratings = ratings
 
     def item(self, parts):
         info = {}
@@ -791,6 +793,9 @@ class MenuRow(object):
             info.update(self.meta)
 
         li.setInfo(type=vtype, infoLabels=info)
+        if info.get('mediatype') == 'movie':
+            li.setArt({'poster': str(self.img)})
+            set_movie_ratings(li, self.ratings)
 
         if self.context:
             li.addContextMenuItems(self.context)
@@ -1089,9 +1094,7 @@ def _movie_runtime_seconds(value):
     if isinstance(value, bool) or value is None:
         return 0
     if isinstance(value, (int, float)):
-        if str(value).strip().isdigit():
-            return int(value)
-        raise ValueError
+        return int(value) if 0 < value < 2 ** 31 else 0
     if not isinstance(value, str):
         return 0
 
@@ -1119,19 +1122,9 @@ def _movie_runtime_seconds(value):
     return 0
 
 
-def _movie_int(value):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _movie_rating(value):
-    try:
-        rating = float(value.replace(',', '.')) if isinstance(value, str) else float(value)
-        return rating if rating > 0 else 0
-    except (TypeError, ValueError):
-        return 0
+def set_movie_ratings(item, ratings):
+    for index, (source, value) in enumerate((ratings or {}).items()):
+        item.setRating(source, value, 0, index == 0)
 
 
 class SoapMovie(object):
@@ -1142,35 +1135,41 @@ class SoapMovie(object):
         self.mid = int(data['id'])
 
     def title(self):
-        return _movie_text(self.data.get('title_ru')) or _movie_text(self.data.get('title')) or str(self.mid)
+        return (_movie_text(self.data.get('title_ru')) or _movie_text(self.data.get('title'))
+                or _movie_text(self.data.get('title_original')) or str(self.mid))
+
+    def ratings(self):
+        values = {source: catalog.rating(self.data.get(source + '_rating'))
+                  for source in ('imdb', 'kinopoisk')}
+        return {key: value for key, value in values.items() if value}
 
     def plot(self):
         return _movie_text(self.data.get('description_ru')) or _movie_text(self.data.get('description'))
 
     def poster(self):
         covers = self.data.get('covers') if isinstance(self.data.get('covers'), dict) else {}
-        return covers.get('big') or icon
+        return _movie_text(covers.get('big')) or _movie_text(covers.get('small')) or icon
 
     def metadata(self):
         title = self.title()
-        original = _movie_text(self.data.get('title'))
+        original = _movie_text(self.data.get('title_original')) or _movie_text(self.data.get('title'))
         metadata = {
             'mediatype': 'movie',
             'title': title,
             'plot': self.plot(),
-            'genre': _movie_text(self.data.get('interests') or self.data.get('genres')),
+            'genre': ', '.join(catalog.topics(self.data)),
             'country': _movie_text(self.data.get('countries'))
         }
 
         optional = {
             'originaltitle': original if original != title else '',
-            'year': _movie_int(self.data.get('year')),
+            'year': catalog.year(self.data.get('year')),
             'duration': _movie_runtime_seconds(self.data.get('runtime')),
-            'rating': _movie_rating(self.data.get('imdb_rating')),
+            'rating': catalog.rating(self.data.get('imdb_rating')),
             'cast': _movie_names(self.data.get('actors')),
             'director': _movie_text(self.data.get('directors')),
             'writer': _movie_text(self.data.get('writers')),
-            'set': _movie_text(self.data.get('franchise'))
+            'set': catalog.franchise(self.data)
         }
         metadata.update((key, value) for key, value in optional.items() if value not in (None, '', [], 0))
         return metadata
@@ -1180,6 +1179,7 @@ class SoapMovie(object):
         li = xbmcgui.ListItem(label=self.title())
         li.setArt({'icon': str(poster), 'thumb': str(poster), 'poster': str(poster)})
         li.setInfo(type='video', infoLabels=self.metadata())
+        set_movie_ratings(li, self.ratings())
         li.setProperty('IsPlayable', 'true')
         return li
 
@@ -1199,7 +1199,7 @@ class SoapMovie(object):
             {'page': 'PlayMovie', 'mid': str(self.mid)}, title,
             self.plot(), img=self.poster(),
             is_folder=False, is_watched=bool(self.data.get('watched')),
-            meta=self.metadata(), context=self.context()
+            meta=self.metadata(), context=self.context(), ratings=self.ratings()
         )
 
 
@@ -1272,12 +1272,9 @@ class SoapApi(object):
         ]
 
     def movies_menu(self):
-        return [
-            MenuRow({'page': 'MovieList', 'param': 'latest'}, l.latest_movies, is_folder=True),
-            MenuRow({'page': 'MovieList', 'param': 'popular'}, l.popular_movies, is_folder=True),
-            MenuRow({'page': 'MovieList', 'param': 'favorite'}, l.favorite_movies, is_folder=True),
-            MenuRow({'page': 'MovieList', 'param': 'all'}, l.all_movies, is_folder=True)
-        ]
+        return [MenuRow({'page': 'MovieList', 'param': kind, 'options': '{}'}, title, is_folder=True)
+                for kind, title in [('latest', l.latest_movies), ('popular', l.popular_movies),
+                                    ('favorite', l.favorite_movies), ('all', l.all_movies)]]
 
     MOVIE_TTL = 3600
     MOVIE_STALE_TTL = 86400
@@ -1293,17 +1290,17 @@ class SoapApi(object):
                 if isinstance(change, list) and len(change) == 2
                 and isinstance(change[0], (float, int)) and change[0] >= cutoff}
 
-    def get_movies(self, kind, offset=0):
+    def _movies(self, kind):
         url = self.POPULAR_MOVIES_URL if kind == 'popular' else self.MOVIES_URL
         try:
-            catalog = self.client.catalog(url, self.MOVIE_TTL, self.MOVIE_STALE_TTL)
+            snapshot = self.client.catalog(url, self.MOVIE_TTL, self.MOVIE_STALE_TTL)
         except SoapException:
             message_error(l.movie_catalog_error)
             return []
 
         changes = self._movie_changes()
         movies = []
-        for row in catalog['data']:
+        for row in snapshot['data']:
             try:
                 movie = SoapMovie(row)
             except (ValueError, KeyError, TypeError, OverflowError):
@@ -1311,25 +1308,41 @@ class SoapApi(object):
                 continue
             for field in ('liked', 'watched'):
                 change = changes.get('{}_{}'.format(movie.mid, field))
-                if change and change[0] >= catalog['at']:
+                if change and change[0] >= snapshot['at']:
                     row[field] = change[1]
-                elif row.get(field) == '0':
-                    row[field] = False
+                else:
+                    row[field] = catalog.flag(row.get(field))
             if kind != 'favorite' or row.get('liked'):
                 movies.append(movie)
 
-        if kind == 'latest':
-            movies.sort(key=lambda movie: movie.mid, reverse=True)
-        elif kind == 'all':
-            movies.sort(key=lambda movie: movie.title().casefold())
+        return movies
 
+    def get_movies(self, kind, offset=0, options=None):
+        movies = catalog.select(self._movies(kind), kind, options or {})
         offset = max(0, offset)
         end = offset + self.PAGE_SIZE
-        rows = [movie.menu() for movie in movies[offset:end]]
+        rows = []
+        state = {}
+        if options is not None:
+            state['options'] = catalog.encode(options)
+            label = l.movie_options if movies else l.no_movies + ' · ' + l.movie_options
+            if options:
+                label += ' · ' + catalog.summary(options)
+            rows.append(MenuRow(dict(state, page='MovieOptions', param=kind), label, is_folder=True))
+        rows.extend(movie.menu() for movie in movies[offset:end])
         if end < len(movies):
-            rows.append(MenuRow({'page': 'MovieList', 'param': kind, 'offset': str(end)},
+            rows.append(MenuRow(dict(state, page='MovieList', param=kind, offset=str(end)),
                                 l.next_page, is_folder=True))
         return rows
+
+    def edit_movies(self, parts):
+        current = catalog.decode(parts.options)
+        options = catalog.edit(self._movies(parts.param), current)
+        # Keep the editor out of the Back stack and store the selection in the directory URL.
+        xbmcplugin.endOfDirectory(h, succeeded=False)
+        if current != options:
+            url = parts.uri({'page': 'MovieList', 'offset': '0', 'options': catalog.encode(options)})
+            xbmc.executebuiltin('Container.Update({},replace)'.format(url))
 
     def movie_action(self, mid, action):
         urls = {
@@ -1560,7 +1573,10 @@ class SoapApi(object):
         elif parts.page == 'Movies':
             return self.movies_menu()
         elif parts.page == 'MovieList':
-            return self.get_movies(parts.param, int(parts.offset or 0))
+            options = catalog.decode(parts.options) if parts.options is not None else None
+            return self.get_movies(parts.param, int(parts.offset or 0), options)
+        elif parts.page == 'MovieOptions':
+            return self.edit_movies(parts)
         elif parts.page == 'PlayMovie':
             self.play_movie(to_int(parts.mid))
             return None
@@ -1617,11 +1633,11 @@ def kodi_draw_list(parts, rows):
         xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_VIDEO_RATING)
         xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_VIDEO_YEAR)
         xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_DATE)
-    xbmcplugin.setContent(h, 'files')
+    xbmcplugin.setContent(h, 'movies' if parts.page == 'MovieList' else 'files')
     xbmcplugin.endOfDirectory(h, cacheToDisc=False)
 
 class KodiUrl(object):
-    __slots__ = ('page', 'param', 'sid', 'season', 'epnum', 'eid', 'mid', 'offset')
+    __slots__ = ('page', 'param', 'sid', 'season', 'epnum', 'eid', 'mid', 'offset', 'options')
 
     def __init__(self, params):
         for key in self.__slots__:
@@ -1629,17 +1645,7 @@ class KodiUrl(object):
 
     @classmethod
     def init(cls):
-        url_params = sys.argv[2][1:]
-
-        parts = url_params.split('&')
-        parts = [_f for _f in parts if _f]
-        params = [x.split('=', 1) for x in parts]
-        result = dict()
-
-        for k, v in params:
-            result[urllib.parse.unquote(k)] = urllib.parse.unquote(v)
-
-        return KodiUrl(result)
+        return cls(dict(urllib.parse.parse_qsl(sys.argv[2][1:], keep_blank_values=True)))
 
     def uri(self, link):
         params = dict([

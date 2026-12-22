@@ -174,6 +174,91 @@ class AddonTests(unittest.TestCase):
         self.assertEqual(favorites[0].link['mid'], '5050')
         self.assertEqual(self.paths(), ['/v2/movies/'])
 
+    def test_title_search_normalizes_words_and_punctuation(self):
+        self.responses.append([dict(MOVIE, title_ru='Ёлки — «Новый год»', title="New Year's Eve",
+                                    title_original='Capodanno'), dict(id=9, title='Unrelated')])
+        for query in ('ГОД  елк', 'ёЛКИ: ноВ', 'year’s, new', 'CAPOD', 'eve елк'):
+            rows = self.api.get_movies('all', options={'query': query})
+            self.assertEqual([r.link['mid'] for r in rows if not r.is_folder], ['42'])
+        self.assertEqual(self.paths(), ['/v2/movies/'])
+
+    def test_combined_filters_missing_values_and_reset(self):
+        match = dict(MOVIE, genres=['Drama'], interests=[{'name': 'Music'}],
+                     franchise={'name': 'A, B'}, year='2021', imdb_rating='8,2',
+                     kinopoisk_rating=7.5, watched='0', **{'4k': '1'})
+        bad = dict(year='2021.8', imdb_rating=True, kinopoisk_rating=11, watched=None,
+                   franchise={}, interests=[None, {}], **{'4k': '0'})
+        self.responses.append([match, {}, {'id': 8, 'runtime': -5.2}] +
+                              [dict(match, id=i, **{k: v}) for i, (k, v) in enumerate(bad.items(), 100)])
+        filters = {'genre': 'Music', 'franchise': 'A, B', 'from': '2020', 'to': '2021',
+                   'imdb_rating': '8', 'kinopoisk_rating': '7.5', '4k': '1', 'watched': '0'}
+        rows = self.api.get_movies('all', options=filters)
+        self.assertEqual([r.link['mid'] for r in rows[1:]], ['42'])
+        self.assertIn('Music', rows[0].title)
+        self.assertIn('Drama', rows[1].meta['genre'])
+        empty = self.api.get_movies('all', options=dict(filters, watched='1'))
+        self.assertEqual(len(empty), 1)
+        self.assertIn(addon.l.no_movies, empty[0].title)
+        self.assertEqual(empty[0].link['page'], 'MovieOptions')
+        self.assertEqual(len(self.api.get_movies('all', options={})), len(bad) + 3)
+        self.assertEqual(self.paths(), ['/v2/movies/'])
+
+    def test_sort_modes_and_default_order(self):
+        data = [dict(id=2, title='Z', year=2024, imdb_rating='7', kinopoisk_rating=9),
+                dict(id=3, title='A', year=2019, imdb_rating=8.5, kinopoisk_rating='7,5'),
+                dict(id=1, title='B', year={}, imdb_rating='nan', kinopoisk_rating=-1)]
+        self.responses.extend([data, data])
+        for kind, sort, expected in [('popular', '', '231'), ('latest', '', '321'),
+                                     ('all', 'title', '312'), ('popular', 'year', '231'),
+                                     ('latest', 'imdb_rating', '321'), ('all', 'kinopoisk_rating', '231')]:
+            rows = self.api.get_movies(kind, options={'sort': sort} if sort else {})
+            self.assertEqual(''.join(r.link['mid'] for r in rows[1:]), expected)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_movie_navigation_large_filtered_catalog_round_trip(self):
+        self.responses.append([dict(id=i, title='Мир + 1', year=2000 + i % 25, watched=i % 2)
+                               for i in range(1, 10001)])
+        options = dict(query='мир + 1', watched='1', sort='year')
+        parts = addon.KodiUrl(dict(self.api.movies_menu()[-1].link, options=addon.catalog.encode(options)))
+        rows = self.api.process(parts)
+        self.assertEqual(len(rows), 102)
+        self.assertEqual(rows[1].meta['year'], 2024)
+        for link in (rows[-1].link, rows[1].link):
+            query = '?' + parts.uri(link).split('?', 1)[1]
+            with patch.object(sys, 'argv', ['plugin://test', '1', query]):
+                restored = addon.KodiUrl.init()
+            self.assertEqual(addon.catalog.decode(restored.options), options)
+            if restored.page == 'MovieList':
+                page = addon.SoapApi().process(restored)
+                self.assertEqual(page[1].meta['year'], 2024)
+                self.assertTrue(all(r.is_watched for r in page if not r.is_folder))
+                self.assertFalse({r.link['mid'] for r in rows[1:-1]} & {r.link['mid'] for r in page[1:-1]})
+        self.assertEqual(self.paths(), ['/v2/movies/'])
+
+    def test_keyboard_dialog_and_movie_art(self):
+        self.responses.append([dict(MOVIE, covers={'small': 'poster'}, description='plot',
+                                    imdb_rating='7.2', kinopoisk_rating=8, runtime='2ч 10м')])
+        parts = addon.KodiUrl(self.api.movies_menu()[-1].link)
+        rows = self.api.process(parts)
+        item = addon.xbmcgui.ListItem.return_value
+        item.reset_mock()
+        addon.kodi_draw_list(parts, rows)
+        addon.xbmcplugin.setContent.assert_called_once_with(1, 'movies')
+        item.setArt.assert_any_call({'poster': 'poster'})
+        item.setRating.assert_any_call('imdb', 7.2, 0, True)
+        item.setRating.assert_any_call('kinopoisk', 8, 0, False)
+        self.assertEqual(rows[1].meta['duration'], 7800)
+        self.assertEqual(rows[1].meta['plot'], 'plot')
+        with patch.object(addon.xbmcgui.Dialog.return_value, 'select', side_effect=[1, 8, 0, -1, 11]):
+            keyboard = addon.xbmc.Keyboard.return_value
+            keyboard.isConfirmed.return_value = True
+            keyboard.getText.return_value = 'Фильм'
+            opts = addon.catalog.edit([], {})
+            self.assertEqual(opts, {'query': 'Фильм', '4k': '1'})
+            self.assertEqual(addon.catalog.edit([], opts), opts)
+            self.assertEqual(addon.catalog.edit([], opts), {})
+        self.assertEqual(self.paths(), ['/v2/movies/'])
+
     def test_account_switch_isolates_cookie_session_catalog_and_position(self):
         self.cache.set('pos_movie_42', 83)
         self.responses.extend([[MOVIE], response(dict(LOGIN, token='other'),
@@ -549,7 +634,7 @@ class Resources(unittest.TestCase):
     def test_xml_and_strings(self):
         ET.parse('addon.xml')
         ET.parse('resources/settings.xml')
-        names = set(re.findall(r'\bl\.(\w+)', Path('addon.py').read_text()))
+        names = set(re.findall(r'\bl\.(\w+)', Path('addon.py').read_text() + Path('resources/lib/catalog.py').read_text()))
         self.assertFalse(names - vars(addon.l).keys())
         ids = set(re.findall(r'loc_str\((\d+)\)', Path('resources/lib/localization.py').read_text()))
         files = list(Path('resources/language').glob('*/strings.po'))

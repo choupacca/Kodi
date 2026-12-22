@@ -259,6 +259,57 @@ class AddonTests(unittest.TestCase):
         for request in self.requests:
             self.assertEqual(request.get_header('X-api-token'), LOGIN['token'])
 
+    def test_movie_savets_403_stops_posts_but_keeps_local_progress(self):
+        self.responses.extend([dict(MOVIE, stream_url='https://example.invalid/movie'), response({}, 403)])
+        with patch.object(addon.SoapVideo, 'play', autospec=True) as play:
+            self.assertTrue(self.api.play_movie(42))
+        video = play.call_args.args[0]
+        self.now += 120
+        video.tick(120)
+        self.now += 120
+        video.tick(240)
+        self.assertEqual(self.cache.get(video.pos_key), 240)
+        video.save(250)
+        video.save(275)
+        self.assertEqual(video.get_pos(), 275)
+        self.assertEqual(self.paths(), ['/v2/movies/description/42/', '/v2/movies/savets/42/'])
+        self.assertTrue(self.api.is_auth)
+
+        self.responses.extend([OK, OK, OK])
+        self.assertTrue(self.api.movie_action(42, 'like'))
+        self.assertTrue(self.api.save_movie_position(43, 125))
+        self.assertTrue(addon.SoapApi().save_movie_position(42, 300))
+        self.assertEqual(self.paths()[2:], ['/v2/movies/like/42/', '/v2/movies/savets/43/',
+                                           '/v2/movies/savets/42/'])
+
+    def test_episode_savets_403_stops_posts_on_pause_and_stop(self):
+        self.responses.append(response({}, 403))
+        video = addon.SoapVideo(42, 'https://example.invalid/episode', 0, MagicMock(), Mock(),
+                                lambda pos: self.api.save_position(42, pos), self.cache)
+        video.save(30)
+        video.tick(45)
+        video.save(60)
+        self.assertEqual(self.cache.get(video.pos_key), 60)
+        self.assertEqual(self.paths(), ['/v2/play/episode/42/savets/'])
+        addon.xbmc.executebuiltin.assert_not_called()
+        self.responses.append(OK)
+        self.assertTrue(self.api.save_movie_position(42, 90))
+
+    def test_episode_refresh_only_after_confirmed_save(self):
+        self.responses.extend([{'ok': 0}, {}, [], OK])
+        for pos in (10, 20, 30):
+            self.assertFalse(self.api.save_position(3, pos))
+            addon.xbmc.executebuiltin.assert_not_called()
+        self.assertTrue(self.api.save_position(3, 40))
+        addon.xbmc.executebuiltin.assert_called_once_with('Container.Refresh')
+
+    def test_transient_save_failure_allows_later_checkpoint(self):
+        self.responses.extend([response({}, 503), OK])
+        self.assertFalse(self.api.save_movie_position(42, 120))
+        self.now += 120
+        self.assertTrue(self.api.save_movie_position(42, 240))
+        self.assertEqual(self.paths(), ['/v2/movies/savets/42/'] * 2)
+
     def test_session_check_403_allows_one_clean_login(self):
         self.now += 601
         self.responses.extend([response({}, 403), dict(LOGIN, token='new')])

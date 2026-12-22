@@ -1253,6 +1253,7 @@ class SoapApi(object):
         self.client = SoapHttpClient(credentials['login'])
         self.auth = SoapAuth(self.client)
         self.config = SoapConfig()
+        self._forbidden_saves = set()
         self.auth.auth(credentials)
 
     @property
@@ -1353,12 +1354,20 @@ class SoapApi(object):
             self.client.cache.rm('pos_movie_{}'.format(mid))
         return True
 
-    def save_movie_position(self, mid, position):
-        try:
-            data = self.client.request(self.MOVIE_SAVE_POSITION_URL.format(mid=mid), {'time': int(position)})
-            return isinstance(data, dict) and data.get('ok') == 1
-        except SoapException:
+    def _save_position(self, url, params):
+        # A 403 applies only to this item's savets endpoint for this invocation.
+        if url in self._forbidden_saves:
             return False
+        try:
+            data = self.client.request(url, params)
+        except SoapException as err:
+            if err.code == 403:
+                self._forbidden_saves.add(url)
+            return False
+        return isinstance(data, dict) and data.get('ok') == 1
+
+    def save_movie_position(self, mid, position):
+        return self._save_position(self.MOVIE_SAVE_POSITION_URL.format(mid=mid), {'time': int(position)})
 
     def play_movie(self, mid):
         try:
@@ -1493,9 +1502,10 @@ class SoapApi(object):
             'eid': eid,
             'time': int(position)
         }
-        data = self.client.request(self.SAVE_POSITION_URL.format(eid=eid), params)
+        if not self._save_position(self.SAVE_POSITION_URL.format(eid=eid), params):
+            return False
         xbmc.executebuiltin('Container.Refresh')
-        return isinstance(data, dict) and data.get('ok', 0) == 1
+        return True
 
     def get_play(self, all_episodes, season, epnum, eid):
         ep_data, img = all_episodes.get_episode(season, epnum, eid)

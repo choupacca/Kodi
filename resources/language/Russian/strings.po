@@ -372,3 +372,23 @@ msgstr "Сбросить поиск, фильтры и сортировку"
 msgctxt "#32321"
 msgid "No matches"
 msgstr "Ничего не найдено"
+
+msgctxt "#32400"
+msgid "Choose a family profile"
+msgstr "Выберите семейный профиль"
+
+msgctxt "#32401"
+msgid "No profile"
+msgstr "Без профиля"
+
+msgctxt "#32402"
+msgid "Profile \u00b7 {0}"
+msgstr "Профиль · {0}"
+
+msgctxt "#32403"
+msgid "Stop playback before changing profiles"
+msgstr "Для смены профиля остановите воспроизведение"
+
+msgctxt "#32404"
+msgid "Cannot confirm profile. Reopen the add-on."
+msgstr "Не удалось подтвердить профиль. Откройте плагин заново."

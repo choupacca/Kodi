@@ -52,6 +52,11 @@ def response(data, status=200, **headers):
     return result
 
 
+def family(fid):
+    return {'family': [{'fid': '007', 'name': ' Alice '}, {'fid': 8, 'name': 'Bob'}],
+            'selected': {'fid': fid} if fid is not None else None}
+
+
 class AddonTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -258,6 +263,251 @@ class AddonTests(unittest.TestCase):
             self.assertEqual(addon.catalog.edit([], opts), opts)
             self.assertEqual(addon.catalog.edit([], opts), {})
         self.assertEqual(self.paths(), ['/v2/movies/'])
+
+    def test_family_formats_and_selection(self):
+        raw = family('007')
+        raw['family'].extend([None, {}, {'name': 'junk', 'fid': '1/2'}, {'fid': 7, 'name': 'dup'}])
+        self.assertEqual(addon.parse_family(raw), ({'7': 'Alice', '8': 'Bob'}, '7'))
+        self.assertEqual(addon.parse_family(family(None))[1], '0')
+        for bad in ({}, {'family': []}, {'family': {}, 'selected': None}, family(9),
+                    family(True), family([7]), family(0), dict(family(None), ok=0)):
+            with self.subTest(data=bad), self.assertRaises(addon.ProfileError):
+                addon.parse_family(bad)
+
+    @patch.object(addon.l, 'current_profile', 'Profile · {0}')
+    def test_family_switch_unset_and_session_reuse(self):
+        self.responses.extend([family(None), OK, family(7), {'ok': '1'}, family(None)])
+        self.api.family.bind()
+        base = self.api.client.cache.path
+        self.assertIn(addon.l.no_profile, self.api.main()[-1].title)
+        with patch.object(Player, 'isPlaying', return_value=False, create=True):
+            with patch.object(addon.xbmcgui.Dialog.return_value, 'select', return_value=1) as choose:
+                self.api.family.choose()
+            self.assertEqual(choose.call_args.kwargs['preselect'], 0)
+            again = addon.SoapApi()
+            again.family.bind()
+            self.assertEqual(again.family.state['fid'], '7')
+            self.assertIn('Alice', again.main()[-1].title)
+            self.assertNotEqual(base, again.client.cache.path)
+            again.family.switch('7')
+            again.family.switch('0')
+            self.assertEqual(again.client.cache.path, base)
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/family/set/7/', '/v2/family/',
+                                        '/v2/family/unset', '/v2/family/'])
+        self.assertEqual([r.data for r in self.requests], [None, b'fid=7', None, b'', None])
+        for req in self.requests:
+            self.assertEqual(req.get_header('X-api-token'), LOGIN['token'])
+        self.assertEqual(self.cache.get('session')['token'], LOGIN['token'])
+
+    def test_family_unsupported_and_empty_accounts(self):
+        for status in (404, 405, 200):
+            self.credentials['username'] = 'ordinary' + str(status)
+            self.responses.extend([LOGIN, response({'family': [], 'selected': None}, status), [MOVIE], OK])
+            self.requests.clear()
+            api = addon.SoapApi()
+            api.family.bind()
+            self.assertEqual(api.family.state['supported'], status == 200)
+            self.assertEqual(len(api.get_movies('all')), 1)
+            again = addon.SoapApi()
+            again.family.bind()
+            self.assertTrue(again.movie_action(42, 'like'))
+            self.assertEqual(len(again.get_movies('favorite')), 1)
+            self.assertEqual(self.paths(), ['/v2/auth/', '/v2/family/', '/v2/movies/', '/v2/movies/like/42/'])
+
+    def test_family_network_failure_is_not_no_profile(self):
+        self.responses.append(TimeoutError())
+        with self.assertRaises(addon.ProfileError):
+            self.api.family.bind()
+        self.assertIsNone(self.cache.get('family'))
+        self.assertIsNone(self.api.family.state)
+        self.now += 16
+        self.responses.extend([family(7), response({}, 404)])
+        self.api.family.bind()
+        with self.assertRaises(addon.ProfileError):
+            self.api.family.bind(refresh=True)
+        self.assertEqual(self.cache.get('family')['fid'], '7')
+        self.assertFalse(self.api.save_movie_position(42, 88))
+        self.assertEqual(self.paths(), ['/v2/family/'] * 3)
+
+    def test_family_rejected_unconfirmed_and_lost_switch(self):
+        self.responses.append(family(7))
+        self.api.family.bind()
+        previous = self.api.family.state
+        path = self.api.client.cache.path
+        with patch.object(Player, 'isPlaying', return_value=False, create=True):
+            for replies in ([{'ok': 0}], [response({}, 403)], [OK, family(7)],
+                            [OK, {'family': []}], [OK, TimeoutError()]):
+                self.responses.extend(replies)
+                with self.assertRaises(addon.SoapException):
+                    self.api.family.switch('8')
+                self.assertEqual(self.api.client.cache.path, path)
+                self.assertEqual(self.cache.get('family'), previous)
+                self.assertFalse(self.api.movie_action(42, 'watch'))
+                self.assertEqual(self.responses, [])
+                self.now += 16
+                self.responses.append(family(7))
+                self.api.family.bind()
+                previous = self.api.family.state
+        self.assertNotIn('/v2/movies/watch/42/', self.paths())
+
+    def test_family_account_catalog_status_and_position_isolation(self):
+        self.cache.set('pos_movie_42', 901)
+        self.cache.set('/movies/', {'at': self.now, 'data': []})
+        self.responses.extend([family(7), [MOVIE], family(7), OK, family(7), OK, family(7), [],
+                               OK, family(8), [MOVIE], OK, family(7)])
+        self.api.family.bind()
+        first = self.api.client.cache
+        self.assertIsNone(first.get('pos_movie_42'))
+        self.assertEqual(len(self.api.get_movies('all')), 1)
+        self.assertTrue(self.api.movie_action(42, 'like'))
+        self.assertTrue(self.api.movie_action(42, 'watch'))
+        self.api.get_list('my')
+        first.set('pos_movie_42', 123)
+        first.set('pos_3', 456)
+        with patch.object(Player, 'isPlaying', return_value=False, create=True):
+            self.api.family.switch('8')
+            other = self.api.client.cache
+            for key in ('pos_movie_42', 'pos_3', '/movies/', '/soap/my/', 'movie_changes'):
+                self.assertIsNone(other.get(key))
+            self.assertFalse(self.api.get_movies('all')[0].is_watched)
+            self.assertEqual(self.api.get_movies('favorite'), [])
+            self.api.family.switch('7')
+        self.assertTrue(self.api.get_movies('favorite')[0].is_watched)
+        self.assertEqual(self.api.client.cache.get('pos_3'), 456)
+        self.credentials['username'] = 'Another'
+        self.responses.extend([LOGIN, family(7)])
+        account = addon.SoapApi()
+        account.family.bind()
+        for key in ('pos_movie_42', 'pos_3', '/movies/', '/soap/my/', 'movie_changes'):
+            self.assertIsNone(account.client.cache.get(key))
+        self.assertFalse(self.api.save_movie_position(42, 221))
+
+    def test_family_rejects_stale_player_and_context_after_switch(self):
+        self.responses.extend([family(7), dict(MOVIE, stream_url='https://example.invalid/movie'),
+                               OK, family(8)])
+        self.api.family.bind()
+        scope = self.api.family.state['scope']
+        with patch.object(addon.SoapVideo, 'play', autospec=True) as play:
+            self.assertTrue(self.api.play_movie(42))
+        video = play.call_args.args[0]
+        other = addon.SoapApi()
+        other.family.bind()
+        with patch.object(Player, 'isPlaying', return_value=True, create=True):
+            with self.assertRaises(addon.ProfileError):
+                other.family.switch('8')
+        with patch.object(Player, 'isPlaying', return_value=False, create=True):
+            other.family.switch('8')
+        video.save(123)
+        self.assertFalse(video.cb_watched())
+        self.assertEqual(video.get_pos(), 123)
+        self.assertIsNone(other.client.cache.get('pos_movie_42'))
+        with self.assertRaises(addon.ProfileError):
+            other.prepare_profile(None, scope)
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/movies/description/42/',
+                                        '/v2/family/set/8/', '/v2/family/'])
+
+    def test_family_server_drift_blocks_post_and_reconciles(self):
+        self.responses.extend([family(7), family(8), family(8)])
+        self.api.family.bind()
+        self.assertFalse(self.api.save_movie_position(42, 101))
+        self.assertFalse(self.api.movie_action(42, 'watch'))
+        self.assertEqual(self.cache.get('family')['fid'], '7')
+        new = addon.SoapApi()
+        new.family.bind()
+        self.assertEqual(new.family.state['fid'], '8')
+        self.assertEqual(self.paths(), ['/v2/family/'] * 3)
+
+    def test_family_guards_concurrent_operations(self):
+        self.responses.append(family(7))
+        self.api.family.bind()
+        with self.cache.lock():
+            self.assertFalse(self.api.save_movie_position(42, 120))
+            with self.assertRaises(addon.SoapException):
+                self.api.family.switch('8')
+        self.assertEqual(self.paths(), ['/v2/family/'])
+
+    def test_family_cached_navigation_and_scoped_actions(self):
+        self.responses.extend([family(7), [dict(MOVIE, id=i) for i in range(1, 202)]])
+        parts = addon.KodiUrl(self.api.movies_menu()[-1].link)
+        self.api.prepare_profile(parts, None)
+        rows = self.api.process(parts)
+        scope = parts.scope
+        _, path, item, _ = rows[1].item(parts)
+        self.assertIn('scope=' + scope, path)
+        self.assertIn(scope, item.addContextMenuItems.call_args.args[0][0][1])
+        for offset in ('0', '100', '200'):
+            again = addon.SoapApi()
+            parts.offset = offset
+            parts.options = addon.catalog.encode({'query': 'фильм', 'sort': 'title'})
+            again.prepare_profile(parts, scope)
+            self.assertTrue(again.process(parts)[1:])
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/movies/'])
+
+    def test_kodi_entry_routes_catalog_editor_and_stale_script(self):
+        def open_folder(url):
+            addon.xbmcplugin.addDirectoryItem.reset_mock()
+            with patch.object(sys, 'argv', ['plugin://test/', '1', '?' + url.partition('?')[2]]):
+                addon.addon_main()
+            return [call.args[1] for call in addon.xbmcplugin.addDirectoryItem.call_args_list]
+
+        self.responses.extend([family(7), family(7), [MOVIE], family(7), OK, family(7), OK, family(8)])
+        root = open_folder('')
+        scope = self.cache.get('family')['scope']
+        sections = open_folder(next(url for url in root if 'page=Movies' in url))
+        all_movies = next(url for url in sections if 'param=all' in url)
+        editor, movie = open_folder(all_movies)
+        self.assertIn('scope=' + scope, movie)
+        with patch.object(addon.catalog, 'edit', return_value={'query': 'Мир + 1'}):
+            open_folder(editor)
+        update = addon.xbmc.executebuiltin.call_args.args[0]
+        self.assertTrue(update.startswith('Container.Update('))
+        filtered = open_folder(update[len('Container.Update('):-len(',replace)')])
+        self.assertEqual(len(filtered), 1)
+        self.assertIn('page=MovieOptions', filtered[0])
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/family/', '/v2/movies/'])
+        with patch.object(sys, 'argv', ['plugin://test/', 'movie_like', '42', scope]):
+            addon.addon_main()
+        self.assertEqual(self.paths()[-1], '/v2/movies/like/42/')
+        with patch.object(Player, 'isPlaying', return_value=False, create=True), patch.object(
+                addon.xbmcgui.Dialog.return_value, 'select', return_value=2):
+            open_folder(next(url for url in root if 'page=Family' in url))
+        self.assertEqual(self.cache.get('family')['fid'], '8')
+        count = len(self.requests)
+        with patch.object(sys, 'argv', ['plugin://test/', 'movie_watch', '42', scope]):
+            addon.addon_main()
+        open_folder(movie)
+        self.assertEqual(len(self.requests), count)
+        addon.xbmcplugin.setResolvedUrl.assert_called_once()
+        self.assertFalse(addon.xbmcplugin.setResolvedUrl.call_args.args[1])
+
+    def test_family_relogin_with_reused_token_and_offline_ordinary_cache(self):
+        self.responses.extend([family(7), LOGIN, dict(family(None), family=[]), [MOVIE], TimeoutError()])
+        self.api.family.bind()
+        self.cache.rm('session')
+        again = addon.SoapApi()
+        again.family.bind()
+        self.assertEqual(again.family.state['fid'], '0')
+        self.assertEqual(len(again.get_movies('all')), 1)
+        self.now += 3601
+        offline = addon.SoapApi()
+        offline.family.bind()
+        self.assertEqual(len(offline.get_movies('all')), 1)
+        self.assertFalse(offline.movie_action(42, 'like'))
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/auth/', '/v2/family/',
+                                        '/v2/movies/', '/v2/auth/check/'])
+
+    def test_family_rechecks_after_session_replacement(self):
+        self.responses.extend([family(7), dict(LOGIN, token='replacement'), family(None)])
+        self.api.family.bind()
+        old = self.api.client.cache
+        old.set('pos_movie_42', 123)
+        self.cache.rm('session')
+        again = addon.SoapApi()
+        again.family.bind()
+        self.assertEqual(again.family.state['fid'], '0')
+        self.assertIsNone(again.client.cache.get('pos_movie_42'))
+        self.assertFalse(self.api.movie_action(42, 'watch'))
+        self.assertEqual(self.paths(), ['/v2/family/', '/v2/auth/', '/v2/family/'])
 
     def test_account_switch_isolates_cookie_session_catalog_and_position(self):
         self.cache.set('pos_movie_42', 83)

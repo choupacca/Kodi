@@ -395,9 +395,27 @@ class SoapVideo(object):
 class SoapCache:
     """All persistent state, including cookies and resume points, belongs to one login."""
 
-    def __init__(self, login):
+    def __init__(self, login, fid=None):
         self.path = os.path.join(soappath, hashlib.sha256(login.encode('utf-8')).hexdigest())
+        if fid is not None:
+            self.path = os.path.join(self.path, 'profile-' + fid)
         os.makedirs(self.path, mode=0o700, exist_ok=True)
+
+    @contextmanager
+    def lock(self):
+        # OS locks are released on close, including after an interrupted Kodi invocation.
+        with open(self.filename('session.lock'), 'a+b') as handle:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (OSError, ImportError):
+                raise SoapException('Session busy') from None
+            yield
 
     def filename(self, key):
         return os.path.join(self.path, hashlib.sha256(key.encode('utf-8')).hexdigest())
@@ -462,19 +480,26 @@ class SoapHttpClient:
     TIMEOUT = 15
 
     def __init__(self, login):
-        self.cache = SoapCache(login)
+        self.login = login
+        self.account = self.cache = SoapCache(login)
+        self.family = None
         self.token = None
-        self.cookies = http.cookiejar.MozillaCookieJar(self.cache.filename('cookies'))
+        self.cookies = http.cookiejar.MozillaCookieJar(self.account.filename('cookies'))
         self.offline = False
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookies))
 
     def request(self, url, params=None):
+        if self.family:
+            return self.family.request(url, params)
+        return self._request(url, params)
+
+    def _request(self, url, params=None):
         # A player can outlive its session. Only explicit login may run without a token.
         if not self.token and url != SoapAuth.AUTH_URL:
             raise SoapException('No active session', 401)
         if self.offline:
             raise TemporaryError()
-        until = self.cache.get('retry_until')
+        until = self.account.get('retry_until')
         if isinstance(until, (int, float)) and until > time.time():
             xbmc.log('Soap4.me request deferred (Retry-After)', xbmc.LOGWARNING)
             raise TemporaryError()
@@ -500,7 +525,7 @@ class SoapHttpClient:
                 raw = response.read()
                 size = len(raw)
                 if response.headers.get('Set-Cookie'):
-                    with self.cache.atomic_write('cookies') as temp:
+                    with self.account.atomic_write('cookies') as temp:
                         if temp:
                             self.cookies.save(temp, ignore_discard=True)
                 if response.headers.get('Content-Encoding') == 'gzip':
@@ -514,21 +539,21 @@ class SoapHttpClient:
             if err.code in (408, 429) or 500 <= err.code < 600:
                 header = (err.headers or {}).get('Retry-After')
                 delay = retry_after(header) if header or err.code == 429 else 15
-                self.cache.set('retry_until', time.time() + delay)
+                self.account.set('retry_until', time.time() + delay)
                 raise TemporaryError() from None
             if err.code == 401 and self.token:
                 token, self.token = self.token, None
-                session = self.cache.get('session')
+                session = self.account.get('session')
                 # Another Kodi invocation may already have obtained a different token.
                 if isinstance(session, dict) and session.get('token') == token:
-                    self.cache.rm('session')
+                    self.account.rm('session')
             raise SoapException(result, err.code) from None
         except (OSError, http.client.HTTPException, EOFError, zlib.error) as err:
             reason = getattr(err, 'reason', err)
             result = type(reason).__name__
             if isinstance(reason, ssl.SSLCertVerificationError):
                 raise SoapException('TLS verification failed') from None
-            self.cache.set('retry_until', time.time() + 15)
+            self.account.set('retry_until', time.time() + 15)
             raise TemporaryError() from None
         except ValueError:
             result = 'invalid JSON'
@@ -675,7 +700,7 @@ class SoapAuth:
 
     def __init__(self, client):
         self.client = client
-        self.cache = client.cache
+        self.cache = client.account
 
     def check(self):
         session = self.cache.get('session')
@@ -736,6 +761,9 @@ class SoapAuth:
             self.cache.set('login_retry_until', time.time() + self.LOGIN_COOLDOWN)
             return False
         self.cache.rm('login_retry_until')
+        # A new login can reset the selected profile even if the token is reused.
+        if self.cache.get('family'):
+            self.cache.set('family_pending', True)
         self.client.token = data['token']
         now = time.time()
         self.cache.set('session', dict(token=self.client.token, till=int(data.get('till') or 0),
@@ -798,7 +826,10 @@ class MenuRow(object):
             set_movie_ratings(li, self.ratings)
 
         if self.context:
-            li.addContextMenuItems(self.context)
+            context = self.context
+            if parts.scope:
+                context = [(title, cmd[:-1] + ', ' + parts.scope + ')') for title, cmd in context]
+            li.addContextMenuItems(context)
 
         if not self.is_folder:
             li.setProperty('IsPlayable', 'true')
@@ -1203,6 +1234,162 @@ class SoapMovie(object):
         )
 
 
+class ProfileError(SoapException):
+    pass
+
+
+def profile_id(value):
+    text = str(value).strip()
+    if not re.fullmatch(r'[0-9]{1,18}', text) or int(text) == 0:
+        raise ProfileError('Invalid profile identifier')
+    return str(int(text))
+
+
+def parse_family(data):
+    if (not isinstance(data, dict) or not isinstance(data.get('family'), list)
+            or 'selected' not in data or data.get('ok') in (0, '0')):
+        raise ProfileError('Invalid profile list')
+    names = {}
+    for item in data['family']:
+        if not isinstance(item, dict) or not isinstance(item.get('name'), str):
+            continue
+        name = item['name'].strip()[:60]
+        if name:
+            with suppress(ProfileError):
+                names.setdefault(profile_id(item.get('fid')), name)
+    selected = data['selected']
+    if selected is None:
+        return names, '0'
+    if not isinstance(selected, dict):
+        raise ProfileError('Invalid selected profile')
+    fid = profile_id(selected.get('fid'))
+    if fid not in names:
+        raise ProfileError('Unknown selected profile')
+    return names, fid
+
+
+class Family:
+    """Bind one Kodi invocation to a confirmed account session and profile."""
+    URL = '/family/'
+    TTL = 600
+
+    def __init__(self, client):
+        self.client = client
+        self.account = client.account
+        self.state = None
+        self.just_checked = False
+
+    def _session(self):
+        session = self.account.get('session')
+        if (not isinstance(session, dict) or not self.client.token
+                or self.client.token != session.get('token')
+                or self.client.login != __addon__.getSetting('username')):
+            raise ProfileError('Session changed')
+        return hashlib.sha256(self.client.token.encode()).hexdigest()
+
+    def check_scope(self):
+        state = self.account.get('family')
+        if (not isinstance(state, dict) or self.account.get('family_pending')
+                or state.get('session') != self._session() or state.get('scope') != self.state['scope']):
+            raise ProfileError('Profile changed')
+
+    def _pending(self):
+        # A lost POST response is ambiguous. Other invocations must recheck before use.
+        self.account.set('family_pending', True)
+        if self.account.get('family_pending') is not True:
+            raise ProfileError('Cannot protect profile change')
+
+    def _fetch(self, previous, expected=None):
+        try:
+            data = self.client._request(self.URL)
+        except SoapException as err:
+            if err.code not in (404, 405) or previous.get('supported') or expected is not None:
+                raise ProfileError('Profile check failed') from None
+            names, fid, supported = {}, '0', False
+        else:
+            names, fid = parse_family(data)
+            supported = True
+        if expected is not None and fid != expected:
+            raise ProfileError('Profile not confirmed')
+        session = self._session()
+        same = (previous.get('session') == session and previous.get('fid') == fid
+                and previous.get('supported') == supported)
+        state = dict(names=names, fid=fid, supported=supported, checked=time.time(),
+                     session=session, scope=previous['scope'] if same else uuid.uuid4().hex)
+        self.account.set('family', state)
+        if self.account.get('family') != state:
+            raise ProfileError('Profile state not saved')
+        self.account.rm('family_pending')
+        return state
+
+    def bind(self, refresh=False):
+        with self.account.lock():
+            session = self._session()
+            state = self.account.get('family')
+            if (not isinstance(state, dict) or not isinstance(state.get('names'), dict)
+                    or not isinstance(state.get('checked'), (float, int))
+                    or not isinstance(state.get('supported'), bool)
+                    or not isinstance(state.get('scope'), str) or not re.fullmatch(r'[0-9a-f]{32}', state['scope'])
+                    or not isinstance(state.get('fid'), str) or not re.fullmatch(r'[0-9]{1,18}', state['fid'])
+                    or state['fid'] not in ('0', *state['names'])):
+                state = {}
+            # An offline auth check can still use an already confirmed, non-family cache.
+            expired = state and state['supported'] and not 0 <= time.time() - state['checked'] < self.TTL
+            if (refresh or state.get('session') != session or self.account.get('family_pending')
+                    or (expired and (state['names'] or not self.client.offline))):
+                self._pending()
+                state = self._fetch(state)
+                self.just_checked = True
+            self._activate(state)
+
+    def _activate(self, state):
+        self.state = state
+        fid = state['fid'] if state['supported'] else 'unsupported'
+        self.client.cache = SoapCache(self.client.login, fid)
+        self.client.family = self
+
+    def request(self, url, params):
+        # Serialize the check and operation with profile switches in other Kodi instances.
+        with self.account.lock():
+            self.check_scope()
+            # A fresh bind already checked the first read. Always verify family writes.
+            if self.state['names'] and (params is not None or not self.just_checked):
+                self._pending()
+                self._fetch(self.state, expected=self.state['fid'])
+            self.just_checked = False
+            return self.client._request(url, params)
+
+    def switch(self, fid):
+        if fid == self.state['fid']:
+            return
+        if fid != '0' and fid not in self.state['names']:
+            raise ProfileError('Unknown profile')
+        with self.account.lock():
+            self.check_scope()
+            if xbmc.Player().isPlaying():
+                raise ProfileError('Playback active')
+            self._pending()
+            path = '/family/unset' if fid == '0' else '/family/set/{}/'.format(fid)
+            data = self.client._request(path, {} if fid == '0' else {'fid': fid})
+            if not isinstance(data, dict) or data.get('ok') not in (1, '1'):
+                raise ProfileError('Profile change rejected')
+            self._activate(self._fetch(self.state, expected=fid))
+            self.just_checked = True
+
+    def choose(self):
+        if xbmc.Player().isPlaying():
+            message_error(l.profile_playing)
+            return
+        names = {'0': l.no_profile, **self.state['names']}
+        ids = list(names)
+        index = xbmcgui.Dialog().select(l.choose_profile, list(names.values()),
+                                        preselect=ids.index(self.state['fid']))
+        if index >= 0 and ids[index] != self.state['fid']:
+            self.switch(ids[index])
+            return True
+        return False
+
+
 class SoapApi(object):
     EPISODES_URL = '/episodes/{0}/'
 
@@ -1254,7 +1441,9 @@ class SoapApi(object):
         self.auth = SoapAuth(self.client)
         self.config = SoapConfig()
         self._forbidden_saves = set()
-        self.auth.auth(credentials)
+        self.family = Family(self.client)
+        with self.client.account.lock():
+            self.auth.auth(credentials)
 
     @property
     def is_auth(self):
@@ -1263,13 +1452,19 @@ class SoapApi(object):
     def main(self):
         self.auth.message_till_days()
 
-        return [
+        rows = [
             MenuRow({'page': 'My', 'param': 'my'}, l.my_shows, is_folder=True),
             MenuRow({'page': 'All', 'param': 'my'}, l.all_shows, is_folder=True),
             MenuRow({'page': 'Continue', 'param': 'my'}, l.unfinished, is_folder=True),
             MenuRow({'page': 'AliveForMe', 'param': 'my'}, l.recommended, is_folder=True),
             MenuRow({'page': 'Movies'}, l.movies, is_folder=True),
         ]
+
+        state = self.family.state
+        if state and state['supported']:
+            active = state['names'].get(state['fid'], l.no_profile)
+            rows.append(MenuRow({'page': 'Family'}, l.current_profile.format(active), is_folder=True))
+        return rows
 
     def movies_menu(self):
         return [MenuRow({'page': 'MovieList', 'param': kind, 'options': '{}'}, title, is_folder=True)
@@ -1548,6 +1743,17 @@ class SoapApi(object):
             self.client.cache.rm(self.LISTS_URL[key])
         return True
 
+    def prepare_profile(self, parts, scope):
+        choosing = parts is not None and parts.page == 'Family'
+        self.family.bind(refresh=choosing)
+        state = self.family.state
+        if scope and scope != state['scope']:
+            raise ProfileError('Stale listing')
+        if not scope and state['names'] and (parts is None or parts.page in ('Play', 'PlayMovie')):
+            raise ProfileError('Missing playback profile')
+        if parts is not None:
+            parts.scope = state['scope']
+
     def process(self, parts):
         if parts.page == 'Main' or parts.page is None:
             return self.main()
@@ -1637,7 +1843,7 @@ def kodi_draw_list(parts, rows):
     xbmcplugin.endOfDirectory(h, cacheToDisc=False)
 
 class KodiUrl(object):
-    __slots__ = ('page', 'param', 'sid', 'season', 'epnum', 'eid', 'mid', 'offset', 'options')
+    __slots__ = ('page', 'param', 'sid', 'season', 'epnum', 'eid', 'mid', 'offset', 'options', 'scope')
 
     def __init__(self, params):
         for key in self.__slots__:
@@ -1707,21 +1913,31 @@ def addon_main():
         api = SoapApi()
         if not api.is_auth:
             message_error(l.error_auth)
-        elif parts is None:
+        else:
+            scope = parts.scope if parts is not None else (sys.argv[3] if len(sys.argv) > 3 else None)
+            api.prepare_profile(parts, scope)
+        if api.is_auth and parts is None:
             if run_action(api, action, sys.argv[2]):
                 xbmc.executebuiltin('Container.Refresh')
                 message_ok(l.done)
             else:
                 message_error(l.error)
             return
-        else:
+        elif api.is_auth and parts.page == 'Family':
+            changed = api.family.choose()
+            xbmcplugin.endOfDirectory(h, succeeded=False)
+            if changed:
+                xbmc.executebuiltin('Container.Refresh')
+            return
+        elif api.is_auth:
             rows = api.process(parts)
             if rows is not None:
+                api.family.check_scope()
                 kodi_draw_list(parts, rows)
             return
     except (SoapException, OSError, ValueError) as err:
         xbmc.log('Soap4.me operation failed: ' + type(err).__name__, xbmc.LOGERROR)
-        message_error(l.error)
+        message_error(l.profile_error if isinstance(err, ProfileError) else l.error)
 
     if parts is not None:
         if parts.page in ('Play', 'PlayMovie'):

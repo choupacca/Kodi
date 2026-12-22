@@ -372,3 +372,23 @@ msgstr ""
 msgctxt "#32321"
 msgid "No matches"
 msgstr ""
+
+msgctxt "#32400"
+msgid "Choose a family profile"
+msgstr ""
+
+msgctxt "#32401"
+msgid "No profile"
+msgstr ""
+
+msgctxt "#32402"
+msgid "Profile \u00b7 {0}"
+msgstr ""
+
+msgctxt "#32403"
+msgid "Stop playback before changing profiles"
+msgstr ""
+
+msgctxt "#32404"
+msgid "Cannot confirm profile. Reopen the add-on."
+msgstr ""

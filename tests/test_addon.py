@@ -199,6 +199,100 @@ class AddonTests(unittest.TestCase):
         self.assertEqual(self.paths(), ['/v2/auth/check/', '/v2/auth/', '/v2/movies/watch/42/'])
         self.assertIsNone(self.cache.get('session'))
 
+    def test_movie_401_keeps_progress_without_more_requests_or_login(self):
+        self.responses.extend([dict(MOVIE, stream_url='https://example.invalid/movie'), response({}, 401)])
+        with patch.object(addon.SoapVideo, 'play', autospec=True) as play:
+            self.assertTrue(self.api.play_movie(42))
+        video = play.call_args.args[0]
+        self.now += 120
+        video.tick(120)
+        self.assertIsNone(self.api.client.token)
+        self.assertFalse(self.api.is_auth)
+        self.assertIsNone(self.cache.get('session'))
+        self.assertEqual(self.cache.get(video.pos_key), 120)
+        self.now += 120
+        video.tick(240)
+        video.save(250)
+        video.save(275)
+        self.assertFalse(video.cb_watched())
+        self.assertEqual(video.get_pos(), 275)
+        self.assertEqual(self.paths(), ['/v2/movies/description/42/', '/v2/movies/savets/42/'])
+        self.responses.append(LOGIN)
+        self.assertTrue(addon.SoapApi().is_auth)
+        self.assertEqual(self.paths()[-1], '/v2/auth/')
+
+    def test_late_401_does_not_remove_a_new_session(self):
+        self.cache.rm('session')
+        self.responses.extend([dict(LOGIN, token='new'), response({}, 401)])
+        self.assertTrue(addon.SoapApi().is_auth)
+        self.assertFalse(self.api.save_movie_position(42, 121))
+        self.assertFalse(self.api.save_movie_position(42, 252))
+        self.assertEqual(addon.SoapApi().client.token, 'new')
+        self.assertEqual(self.paths(), ['/v2/auth/', '/v2/movies/savets/42/'])
+
+    def test_episode_401_keeps_position_through_completion(self):
+        episodes = Mock()
+        episodes.get_episode.return_value = ({'sid': 7, 'eid': 3, 'ehash': 'test'}, 'poster')
+        self.responses.extend([dict(OK, title='Episode', stream='https://example.invalid/episode',
+                                    start_from=0), response({}, 401)])
+        player = addon.SoapPlayer()
+        player.play = Mock()
+        addon.xbmc.Monitor.return_value.abortRequested.return_value = True
+        with patch.object(addon, 'SoapPlayer', return_value=player), patch.object(addon.xbmc, 'sleep'):
+            self.api.get_play(episodes, 1, 1, 3)
+        player.watched_time, player.total_time = 30, 100
+        player.onPlayBackPaused()
+        player.watched_time = 95
+        player.ontime_callback(95)
+        player.onPlayBackEnded()
+        self.assertEqual(self.cache.get('pos_3'), 95)
+        self.assertEqual(self.paths(), ['/v2/play/episode/3/', '/v2/play/episode/3/savets/'])
+        addon.xbmc.executebuiltin.assert_not_called()
+
+    def test_operation_403_preserves_session_and_other_operations(self):
+        self.responses.extend([response({}, 403), OK, [MOVIE]])
+        self.assertFalse(self.api.movie_action(42, 'like'))
+        self.assertIsNone(self.cache.get('movie_changes'))
+        self.assertTrue(self.api.save_movie_position(42, 123))
+        self.assertEqual(len(addon.SoapApi().get_movies('all')), 1)
+        self.assertEqual(self.paths(), ['/v2/movies/like/42/', '/v2/movies/savets/42/', '/v2/movies/'])
+        for request in self.requests:
+            self.assertEqual(request.get_header('X-api-token'), LOGIN['token'])
+
+    def test_session_check_403_allows_one_clean_login(self):
+        self.now += 601
+        self.responses.extend([response({}, 403), dict(LOGIN, token='new')])
+        self.assertTrue(addon.SoapApi().is_auth)
+        self.assertEqual(self.paths(), ['/v2/auth/check/', '/v2/auth/'])
+        self.assertIsNone(self.requests[-1].get_header('X-api-token'))
+        self.assertEqual(self.cache.get('session')['token'], 'new')
+
+    def test_login_rejections_throttle_only_that_account_across_runs(self):
+        for status in (200, 401, 403):
+            with self.subTest(status=status):
+                self.credentials['username'] = 'rejected-{}'.format(status)
+                self.requests.clear()
+                self.responses.extend([response({'ok': 0}, status), LOGIN])
+                self.assertFalse(addon.SoapApi().is_auth)
+                self.assertFalse(addon.SoapApi().is_auth)
+                self.now += 59
+                self.assertFalse(addon.SoapApi().is_auth)
+                self.assertEqual(self.paths(), ['/v2/auth/'])
+                self.now += 1
+                self.assertTrue(addon.SoapApi().is_auth)
+                self.assertEqual(self.paths(), ['/v2/auth/', '/v2/auth/'])
+        self.assertNotIn('private-password', str(addon.xbmc.log.call_args_list))
+
+    def test_rejected_login_does_not_delay_a_different_account(self):
+        self.cache.rm('session')
+        self.responses.extend([response({}, 403), LOGIN])
+        self.assertFalse(addon.SoapApi().is_auth)
+        self.credentials['username'] = 'Bob'
+        self.assertTrue(addon.SoapApi().is_auth)
+        self.credentials['username'] = 'Alice'
+        self.assertFalse(addon.SoapApi().is_auth)
+        self.assertEqual(self.paths(), ['/v2/auth/', '/v2/auth/'])
+
     def test_429_persists_seconds_date_and_default(self):
         for header, seconds in [('35', 35), ('bad', 60), (None, 60),
                                 (email.utils.formatdate(self.now + 200, usegmt=True), 45)]:

@@ -247,7 +247,8 @@ class SoapVideo(object):
     def save(self, pos):
         if not self.movie:
             self.cache.set(self.pos_key, pos)
-            self.cb_save_pos(pos)
+            with suppress(SoapException):
+                self.cb_save_pos(pos)
             return
         seconds = int(pos)
         if seconds <= 0:
@@ -319,9 +320,9 @@ class SoapVideo(object):
         def watched_cb():
             if not watched_sent[0]:
                 watched_sent[0] = True
-                if not self.movie:
-                    self.cache.rm(self.pos_key)
-                self.cb_watched()
+                with suppress(SoapException):
+                    if self.cb_watched() and not self.movie:
+                        self.cache.rm(self.pos_key)
 
         def play_callback(player):
             # 0 - default, 1 - translate, 2 - original
@@ -467,6 +468,9 @@ class SoapHttpClient:
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookies))
 
     def request(self, url, params=None):
+        # A player can outlive its session. Only explicit login may run without a token.
+        if not self.token and url != SoapAuth.AUTH_URL:
+            raise SoapException('No active session', 401)
         if self.offline:
             raise TemporaryError()
         until = self.cache.get('retry_until')
@@ -511,8 +515,12 @@ class SoapHttpClient:
                 delay = retry_after(header) if header or err.code == 429 else 15
                 self.cache.set('retry_until', time.time() + delay)
                 raise TemporaryError() from None
-            if err.code == 401:
-                self.cache.rm('session')
+            if err.code == 401 and self.token:
+                token, self.token = self.token, None
+                session = self.cache.get('session')
+                # Another Kodi invocation may already have obtained a different token.
+                if isinstance(session, dict) and session.get('token') == token:
+                    self.cache.rm('session')
             raise SoapException(result, err.code) from None
         except (OSError, http.client.HTTPException, EOFError, zlib.error) as err:
             reason = getattr(err, 'reason', err)
@@ -662,6 +670,7 @@ class SoapConfig(object):
 class SoapAuth:
     AUTH_URL = '/auth/'
     CHECK_URL = '/auth/check/'
+    LOGIN_COOLDOWN = 60
 
     def __init__(self, client):
         self.client = client
@@ -708,14 +717,24 @@ class SoapAuth:
             return False
         if self.check():
             return True
+        self.client.token = None
+        until = self.cache.get('login_retry_until')
+        if isinstance(until, (int, float)) and until > time.time():
+            return False
         self.cache.rm('session')
         self.client.cookies.clear()
         self.cache.rm('cookies')
-        self.client.token = None
-        data = self.client.request(self.AUTH_URL, credentials)
+        try:
+            data = self.client.request(self.AUTH_URL, credentials)
+        except SoapException as err:
+            if err.code not in (401, 403):
+                raise
+            data = None
         if (not isinstance(data, dict) or data.get('ok') != 1
                 or not isinstance(data.get('token'), str) or not data['token']):
+            self.cache.set('login_retry_until', time.time() + self.LOGIN_COOLDOWN)
             return False
+        self.cache.rm('login_retry_until')
         self.client.token = data['token']
         now = time.time()
         self.cache.set('session', dict(token=self.client.token, till=int(data.get('till') or 0),
@@ -1234,7 +1253,11 @@ class SoapApi(object):
         self.client = SoapHttpClient(credentials['login'])
         self.auth = SoapAuth(self.client)
         self.config = SoapConfig()
-        self.is_auth = self.auth.auth(credentials)
+        self.auth.auth(credentials)
+
+    @property
+    def is_auth(self):
+        return bool(self.client.token)
 
     def main(self):
         self.auth.message_till_days()

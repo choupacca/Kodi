@@ -32,6 +32,34 @@ msgctxt "#30012"
 msgid "Password"
 msgstr "Ваш пароль"
 
+msgctxt "#30013"
+msgid "Family profiles"
+msgstr "Семейные профили"
+
+msgctxt "#30014"
+msgid "Movies"
+msgstr "Фильмы"
+
+msgctxt "#30015"
+msgid "Movie title language"
+msgstr "Язык названий фильмов"
+
+msgctxt "#30016"
+msgid "English"
+msgstr "Английский"
+
+msgctxt "#30017"
+msgid "Russian"
+msgstr "Русский"
+
+msgctxt "#30018"
+msgid "Maximum movie quality (HLS)"
+msgstr "Максимальное качество фильмов (HLS)"
+
+msgctxt "#30019"
+msgid "Auto (Kodi)"
+msgstr "Авто (Kodi)"
+
 msgctxt "#30020"
 msgid "Episode list"
 msgstr "Список видео"
@@ -59,6 +87,10 @@ msgstr "FullHD"
 msgctxt "#30026"
 msgid "4K"
 msgstr "4K"
+
+msgctxt "#30027"
+msgid "1080p"
+msgstr "1080p"
 
 msgctxt "#30031"
 msgid "Available translation"
@@ -212,6 +244,10 @@ msgctxt "#32044"
 msgid "Mark as Watched"
 msgstr "Пометить как просмотренный"
 
+msgctxt "#32058"
+msgid "Full movie information"
+msgstr "Полная информация о фильме"
+
 msgctxt "#32101"
 msgid "Play"
 msgstr "Воспроизвести"
@@ -239,6 +275,14 @@ msgstr "Ошибка авторизации"
 msgctxt "#32204"
 msgid "Login or password are incorrect"
 msgstr "Неверное имя пользователя или пароль"
+
+msgctxt "#32207"
+msgid "Movie information unavailable"
+msgstr "Не удалось получить информацию о фильме"
+
+msgctxt "#32208"
+msgid "Kodi has not confirmed playback. Progress monitoring stopped."
+msgstr "Kodi не подтвердил запуск. Отслеживание позиции остановлено."
 
 msgctxt "#32211"
 msgid "Done"
@@ -284,3 +328,111 @@ msgstr "Не удалось воспроизвести фильм"
 msgctxt "#32057"
 msgid "Next page"
 msgstr "Следующая страница"
+
+msgctxt "#32300"
+msgid "Search, filters and sorting"
+msgstr "Поиск, фильтры и сортировка"
+
+msgctxt "#32301"
+msgid "Search by title"
+msgstr "Поиск по названию"
+
+msgctxt "#32302"
+msgid "Genre or topic"
+msgstr "Жанр или тема"
+
+msgctxt "#32303"
+msgid "Franchise"
+msgstr "Франшиза"
+
+msgctxt "#32304"
+msgid "Year from"
+msgstr "Год от"
+
+msgctxt "#32305"
+msgid "Year through"
+msgstr "Год до"
+
+msgctxt "#32306"
+msgid "IMDb ≥"
+msgstr "IMDb ≥"
+
+msgctxt "#32307"
+msgid "Kinopoisk ≥"
+msgstr "Кинопоиск ≥"
+
+msgctxt "#32308"
+msgid "4K only"
+msgstr "Только 4K"
+
+msgctxt "#32309"
+msgid "Watch status"
+msgstr "Статус просмотра"
+
+msgctxt "#32310"
+msgid "Watched"
+msgstr "Просмотренные"
+
+msgctxt "#32311"
+msgid "Unwatched"
+msgstr "Непросмотренные"
+
+msgctxt "#32312"
+msgid "Sort by"
+msgstr "Сортировка"
+
+msgctxt "#32313"
+msgid "Title (A–Z)"
+msgstr "По названию (А–Я)"
+
+msgctxt "#32314"
+msgid "Year (newest first)"
+msgstr "По году (сначала новые)"
+
+msgctxt "#32315"
+msgid "IMDb (highest first)"
+msgstr "По IMDb (сначала высокий)"
+
+msgctxt "#32316"
+msgid "Kinopoisk (highest first)"
+msgstr "По Кинопоиску (сначала высокий)"
+
+msgctxt "#32317"
+msgid "Default order"
+msgstr "Исходный порядок"
+
+msgctxt "#32318"
+msgid "Any"
+msgstr "Любой вариант"
+
+msgctxt "#32319"
+msgid "Show movies"
+msgstr "Показать фильмы"
+
+msgctxt "#32320"
+msgid "Reset search, filters and sorting"
+msgstr "Сбросить поиск, фильтры и сортировку"
+
+msgctxt "#32321"
+msgid "No matches"
+msgstr "Ничего не найдено"
+
+msgctxt "#32400"
+msgid "Choose a family profile"
+msgstr "Выберите семейный профиль"
+
+msgctxt "#32401"
+msgid "No profile"
+msgstr "Без профиля"
+
+msgctxt "#32402"
+msgid "Profile · {0}"
+msgstr "Профиль · {0}"
+
+msgctxt "#32403"
+msgid "Stop playback before changing profiles"
+msgstr "Для смены профиля остановите воспроизведение"
+
+msgctxt "#32404"
+msgid "Cannot confirm profile. Reopen the add-on."
+msgstr "Не удалось подтвердить профиль. Откройте плагин заново."

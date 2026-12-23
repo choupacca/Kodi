@@ -32,6 +32,34 @@ msgctxt "#30012"
 msgid "Password"
 msgstr ""
 
+msgctxt "#30013"
+msgid "Family profiles"
+msgstr ""
+
+msgctxt "#30014"
+msgid "Movies"
+msgstr ""
+
+msgctxt "#30015"
+msgid "Movie title language"
+msgstr ""
+
+msgctxt "#30016"
+msgid "English"
+msgstr ""
+
+msgctxt "#30017"
+msgid "Russian"
+msgstr ""
+
+msgctxt "#30018"
+msgid "Maximum movie quality (HLS)"
+msgstr ""
+
+msgctxt "#30019"
+msgid "Auto (Kodi)"
+msgstr ""
+
 msgctxt "#30020"
 msgid "Episode list"
 msgstr ""
@@ -58,6 +86,10 @@ msgstr ""
 
 msgctxt "#30026"
 msgid "4K"
+msgstr ""
+
+msgctxt "#30027"
+msgid "1080p"
 msgstr ""
 
 msgctxt "#30031"
@@ -212,6 +244,10 @@ msgctxt "#32044"
 msgid "Mark as Watched"
 msgstr ""
 
+msgctxt "#32058"
+msgid "Full movie information"
+msgstr ""
+
 msgctxt "#32101"
 msgid "Play"
 msgstr ""
@@ -238,6 +274,14 @@ msgstr ""
 
 msgctxt "#32204"
 msgid "Login or password are incorrect"
+msgstr ""
+
+msgctxt "#32207"
+msgid "Movie information unavailable"
+msgstr ""
+
+msgctxt "#32208"
+msgid "Kodi has not confirmed playback. Progress monitoring stopped."
 msgstr ""
 
 msgctxt "#32211"
@@ -283,4 +327,112 @@ msgstr ""
 
 msgctxt "#32057"
 msgid "Next page"
+msgstr ""
+
+msgctxt "#32300"
+msgid "Search, filters and sorting"
+msgstr ""
+
+msgctxt "#32301"
+msgid "Search by title"
+msgstr ""
+
+msgctxt "#32302"
+msgid "Genre or topic"
+msgstr ""
+
+msgctxt "#32303"
+msgid "Franchise"
+msgstr ""
+
+msgctxt "#32304"
+msgid "Year from"
+msgstr ""
+
+msgctxt "#32305"
+msgid "Year through"
+msgstr ""
+
+msgctxt "#32306"
+msgid "IMDb ≥"
+msgstr ""
+
+msgctxt "#32307"
+msgid "Kinopoisk ≥"
+msgstr ""
+
+msgctxt "#32308"
+msgid "4K only"
+msgstr ""
+
+msgctxt "#32309"
+msgid "Watch status"
+msgstr ""
+
+msgctxt "#32310"
+msgid "Watched"
+msgstr ""
+
+msgctxt "#32311"
+msgid "Unwatched"
+msgstr ""
+
+msgctxt "#32312"
+msgid "Sort by"
+msgstr ""
+
+msgctxt "#32313"
+msgid "Title (A–Z)"
+msgstr ""
+
+msgctxt "#32314"
+msgid "Year (newest first)"
+msgstr ""
+
+msgctxt "#32315"
+msgid "IMDb (highest first)"
+msgstr ""
+
+msgctxt "#32316"
+msgid "Kinopoisk (highest first)"
+msgstr ""
+
+msgctxt "#32317"
+msgid "Default order"
+msgstr ""
+
+msgctxt "#32318"
+msgid "Any"
+msgstr ""
+
+msgctxt "#32319"
+msgid "Show movies"
+msgstr ""
+
+msgctxt "#32320"
+msgid "Reset search, filters and sorting"
+msgstr ""
+
+msgctxt "#32321"
+msgid "No matches"
+msgstr ""
+
+msgctxt "#32400"
+msgid "Choose a family profile"
+msgstr ""
+
+msgctxt "#32401"
+msgid "No profile"
+msgstr ""
+
+msgctxt "#32402"
+msgid "Profile · {0}"
+msgstr ""
+
+msgctxt "#32403"
+msgid "Stop playback before changing profiles"
+msgstr ""
+
+msgctxt "#32404"
+msgid "Cannot confirm profile. Reopen the add-on."
 msgstr ""

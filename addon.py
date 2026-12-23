@@ -7,6 +7,7 @@ import urllib.request, urllib.parse, urllib.error, os, sys
 import datetime as dt
 import re
 import resources.lib.localization as l
+from resources.lib import catalog
 
 import ssl
 import math
@@ -15,7 +16,7 @@ import http.client
 import email.utils
 import tempfile
 import zlib
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 
 __settings__ = xbmcaddon.Addon(id='plugin.video.soap4.me')
 
@@ -65,8 +66,22 @@ else:
 soappath = os.path.join(profile, "soap4me")
 
 def clean_cache():
-    if os.path.exists(soappath):
-        shutil.rmtree(soappath)
+    if os.path.isdir(soappath):
+        # Acquire all existing account locks before deleting anything. Never unlink
+        # a lock file, even when idle: another process may already have it open.
+        with ExitStack() as locks:
+            targets = []
+            for entry in list(os.scandir(soappath)):
+                if entry.is_dir(follow_symlinks=False) and re.fullmatch('[0-9a-f]{64}', entry.name):
+                    lock = locks.enter_context(SoapCache.lock_dir(entry.path))
+                    targets.extend(item for item in os.scandir(entry.path) if item.path != lock)
+                else:
+                    targets.append(entry)
+            for item in targets:
+                if item.is_dir(follow_symlinks=False):
+                    shutil.rmtree(item.path)
+                else:
+                    os.remove(item.path)
     __addon__.setSetting('_token', '0')
     __addon__.setSetting('_token_sid', '0')
     __addon__.setSetting('_token_valid', '0')
@@ -80,6 +95,7 @@ ACTIONS = (
     'unwatch',
     'mark_watched',
     'mark_unwatched',
+    'movie_info',
     'movie_like',
     'movie_unlike',
     'movie_watch',
@@ -104,6 +120,32 @@ def get_time(sec):
 
     return "%02d:%02d" %(min, sec)
 
+
+def configure_movie_stream(item, url, limit):
+    """Pass an explicit HLS preference to ISA without fetching or rewriting the URL."""
+    path = url.split('|', 1)[0].split('?', 1)[0].split('#', 1)[0].lower()
+    hls = path.startswith(('https://', 'http://')) and path.endswith('.m3u8')
+    mode = 'native'
+    if limit and hls and '|' not in url and xbmc.getCondVisibility('System.AddonIsEnabled(inputstream.adaptive)'):
+        try:
+            version = xbmcaddon.Addon('inputstream.adaptive').getAddonInfo('version')
+            major, minor = map(int, version.split('.')[:2])
+        except (RuntimeError, ValueError, AttributeError):
+            major, minor = 0, 0
+        if (major, minor) >= (20, 2):
+            item.setMimeType('application/vnd.apple.mpegurl')
+            item.setContentLookup(False)
+            item.setProperty('inputstream', 'inputstream.adaptive')
+            if major == 20:
+                item.setProperty('inputstream.adaptive.manifest_type', 'hls')
+            item.setProperty('inputstream.adaptive.stream_selection_type', 'fixed-res')
+            item.setProperty('inputstream.adaptive.chooser_resolution_max', limit)
+            mode = 'isa-fixed'
+    xbmc.log('Soap4.me movie stream format={} player={} requested={}'.format(
+        'm3u8' if hls else 'unknown', mode, limit or 'auto'),
+        xbmc.LOGWARNING if limit and mode == 'native' else xbmc.LOGDEBUG)
+
+
 class SoapPlayer(xbmc.Player):
 
     def __init__(self, *args, **kwargs):
@@ -127,6 +169,20 @@ class SoapPlayer(xbmc.Player):
         self.movie_url = url.split('|', 1)[0]
         self.play_id = uuid.uuid4().hex
         item.setProperty('soap4me.play_id', self.play_id)
+        self.started_waiting = time.monotonic()
+
+    def movie_event(self, event, level=xbmc.LOGDEBUG):
+        elapsed = int((time.monotonic() - self.started_waiting) * 1000)
+        xbmc.log('Soap4.me movie {} {} ms'.format(event, elapsed), level)
+
+    def onAVStarted(self):
+        if self.movie_url and self.playing_movie():
+            self.movie_event('av-ready')
+
+    def onPlayBackError(self):
+        # Kodi's error callback has no item identifier. Never act on it alone.
+        if self.movie_url and not self.finalized:
+            self.movie_event('player-error-event', xbmc.LOGWARNING)
 
     def playing_movie(self):
         if self.finalized or not self.isPlaying():
@@ -166,6 +222,8 @@ class SoapPlayer(xbmc.Player):
     def onPlayBackStarted(self):
         """Will be called when xbmc starts playing a file."""
         if not self.movie_url or self.playing_movie():
+            if self.movie_url:
+                self.movie_event('player-started')
             self.is_start = True
             self.play_callback(self)
         return super().onPlayBackStarted()
@@ -220,6 +278,19 @@ class SoapPlayer(xbmc.Player):
             total = self.total_time
         if self.movie_url and (not math.isfinite(pos) or pos <= 0):
             return
+        if self.movie_url and not self.watched_time:
+            # Only log known labels, never arbitrary text supplied by a stream.
+            codec = resolution = decoder = 'unknown'
+            with suppress(RuntimeError, AttributeError):
+                value = xbmc.getInfoLabel('VideoPlayer.VideoCodec').lower()
+                if value in ('h264', 'avc', 'hevc', 'h265', 'av1', 'vp9', 'mpeg2video', 'mpeg4'):
+                    codec = value
+                value = xbmc.getInfoLabel('VideoPlayer.VideoResolution').lower()
+                if value in ('480', '540', '576', '720', '1080', '1440', '2160', '4k', '8k'):
+                    resolution = value
+                if xbmc.getInfoLabel('Player.Process(videodecoder)'):
+                    decoder = 'hardware' if xbmc.getCondVisibility('Player.Process(videohwdecoder)') else 'software'
+            self.movie_event('first-position codec={} resolution={} decoder={}'.format(codec, resolution, decoder))
         self.watched_time = pos
         self.total_time = total
         self.ontime_callback(pos)
@@ -364,16 +435,19 @@ class SoapVideo(object):
         self.li.setProperty('StartOffset', str(pos))
         monitor = xbmc.Monitor()
         if self.movie:
-            p.bind_movie(self.url, self.li)
             self.li.setPath(self.url)
+            p.bind_movie(self.url, self.li)
+            p.movie_event('handoff')
             xbmcplugin.setResolvedUrl(h, True, self.li)
             deadline = time.monotonic() + 30
             while not monitor.abortRequested() and not p.is_start and not p.playing_movie():
                 if time.monotonic() >= deadline:
-                    xbmc.log('Soap4.me movie playback start timeout', xbmc.LOGERROR)
-                    message_error(l.movie_playback_error)
+                    p.movie_event('monitor-timeout', xbmc.LOGERROR)
+                    message_error(l.movie_monitor_timeout)
                     return
                 xbmc.sleep(250)
+            if not monitor.abortRequested():
+                p.movie_event('monitor-attached')
             try:
                 while not monitor.abortRequested() and p.playing_movie():
                     p.update_time()
@@ -394,9 +468,32 @@ class SoapVideo(object):
 class SoapCache:
     """All persistent state, including cookies and resume points, belongs to one login."""
 
-    def __init__(self, login):
+    def __init__(self, login, fid=None):
         self.path = os.path.join(soappath, hashlib.sha256(login.encode('utf-8')).hexdigest())
+        if fid is not None:
+            self.path = os.path.join(self.path, 'profile-' + fid)
         os.makedirs(self.path, mode=0o700, exist_ok=True)
+
+    def lock(self):
+        return self.lock_dir(self.path)
+
+    @staticmethod
+    @contextmanager
+    def lock_dir(path):
+        # OS locks are released on close, including after an interrupted Kodi invocation.
+        filename = os.path.join(path, hashlib.sha256(b'session.lock').hexdigest())
+        with open(filename, 'a+b') as handle:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (OSError, ImportError):
+                raise SoapException('Session busy') from None
+            yield filename
 
     def filename(self, key):
         return os.path.join(self.path, hashlib.sha256(key.encode('utf-8')).hexdigest())
@@ -461,19 +558,27 @@ class SoapHttpClient:
     TIMEOUT = 15
 
     def __init__(self, login):
-        self.cache = SoapCache(login)
+        self.login = login
+        self.account = self.cache = SoapCache(login)
+        self.family = None
         self.token = None
-        self.cookies = http.cookiejar.MozillaCookieJar(self.cache.filename('cookies'))
+        self.generation = ''
+        self.cookies = http.cookiejar.MozillaCookieJar(self.account.filename('cookies'))
         self.offline = False
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookies))
 
     def request(self, url, params=None):
+        if self.family:
+            return self.family.request(url, params)
+        return self._request(url, params)
+
+    def _request(self, url, params=None):
         # A player can outlive its session. Only explicit login may run without a token.
         if not self.token and url != SoapAuth.AUTH_URL:
             raise SoapException('No active session', 401)
         if self.offline:
             raise TemporaryError()
-        until = self.cache.get('retry_until')
+        until = self.account.get('retry_until')
         if isinstance(until, (int, float)) and until > time.time():
             xbmc.log('Soap4.me request deferred (Retry-After)', xbmc.LOGWARNING)
             raise TemporaryError()
@@ -499,7 +604,7 @@ class SoapHttpClient:
                 raw = response.read()
                 size = len(raw)
                 if response.headers.get('Set-Cookie'):
-                    with self.cache.atomic_write('cookies') as temp:
+                    with self.account.atomic_write('cookies') as temp:
                         if temp:
                             self.cookies.save(temp, ignore_discard=True)
                 if response.headers.get('Content-Encoding') == 'gzip':
@@ -513,21 +618,21 @@ class SoapHttpClient:
             if err.code in (408, 429) or 500 <= err.code < 600:
                 header = (err.headers or {}).get('Retry-After')
                 delay = retry_after(header) if header or err.code == 429 else 15
-                self.cache.set('retry_until', time.time() + delay)
+                self.account.set('retry_until', time.time() + delay)
                 raise TemporaryError() from None
             if err.code == 401 and self.token:
                 token, self.token = self.token, None
-                session = self.cache.get('session')
+                session = self.account.get('session')
                 # Another Kodi invocation may already have obtained a different token.
                 if isinstance(session, dict) and session.get('token') == token:
-                    self.cache.rm('session')
+                    self.account.rm('session')
             raise SoapException(result, err.code) from None
         except (OSError, http.client.HTTPException, EOFError, zlib.error) as err:
             reason = getattr(err, 'reason', err)
             result = type(reason).__name__
             if isinstance(reason, ssl.SSLCertVerificationError):
                 raise SoapException('TLS verification failed') from None
-            self.cache.set('retry_until', time.time() + 15)
+            self.account.set('retry_until', time.time() + 15)
             raise TemporaryError() from None
         except ValueError:
             result = 'invalid JSON'
@@ -576,6 +681,11 @@ class SoapHttpClient:
         if not valid(data):
             xbmc.log('Soap4.me invalid catalog', xbmc.LOGWARNING)
             raise SoapException('Invalid catalog')
+        if movies:
+            for row in data:
+                if isinstance(row, dict):
+                    row.pop('stream_url', None)
+                    row.pop('start_from', None)
         entry = {'at': now, 'data': data}
         if ttl:
             self.cache.set(url, entry)
@@ -595,6 +705,8 @@ class KodiConfig:
 
 class SoapConfig(object):
     def __init__(self):
+        self.russian_titles = __addon__.getSetting('movie_title_language') == '1'
+        self.movie_limit = {'1': '720p', '2': '1080p'}.get(__addon__.getSetting('movie_quality'))
         self.quality = to_int(__addon__.getSetting('quality')) # 0 all, 1 SD, 2 720p, 3 FullHD, 4 4K
         self.translate = to_int(__addon__.getSetting('translate')) # 0 all, 1 subs, 2 voice
         self.audio =  to_int(__addon__.getSetting('audio')) == 1 # 0 all, 1 rus 2 orig
@@ -674,7 +786,7 @@ class SoapAuth:
 
     def __init__(self, client):
         self.client = client
-        self.cache = client.cache
+        self.cache = client.account
 
     def check(self):
         session = self.cache.get('session')
@@ -690,6 +802,7 @@ class SoapAuth:
         except (OSError, ValueError):
             pass
         self.client.token = session['token']
+        self.client.generation = session.get('generation', '')
         if session['check'] > now:
             return True
 
@@ -735,9 +848,12 @@ class SoapAuth:
             self.cache.set('login_retry_until', time.time() + self.LOGIN_COOLDOWN)
             return False
         self.cache.rm('login_retry_until')
+        # A new login can replace the cookie session even if the token is reused.
+        self.client.generation = uuid.uuid4().hex
         self.client.token = data['token']
         now = time.time()
-        self.cache.set('session', dict(token=self.client.token, till=int(data.get('till') or 0),
+        self.cache.set('session', dict(token=self.client.token, generation=self.client.generation,
+                                       till=int(data.get('till') or 0),
                                        valid=now + 7 * 86400, check=now + 600))
         return True
 
@@ -759,10 +875,10 @@ if (xbmc.__version__ < '2.24.0') or (xbmc.getSkinDir() != 'skin.estuary'):
     _light = lambda text: text
 
 class MenuRow(object):
-    __slots__ = ('link', 'title', 'description', 'img', 'is_folder', 'is_watched', 'is_finished', 'meta', 'context')
+    __slots__ = ('link', 'title', 'description', 'img', 'is_folder', 'is_watched', 'is_finished', 'meta', 'context', 'ratings')
 
     def __init__(self, link, title, description='', img=None,
-                 is_folder=False, is_watched=False, is_finished=False, meta=None, context=None):
+                 is_folder=False, is_watched=None, is_finished=False, meta=None, context=None, ratings=None):
         self.link = link
         self.title = title
         self.description = description
@@ -771,7 +887,8 @@ class MenuRow(object):
         self.is_watched = is_watched
         self.is_finished = is_finished
         self.meta = meta
-        self.context=context
+        self.context = context
+        self.ratings = ratings
 
     def item(self, parts):
         info = {}
@@ -784,16 +901,23 @@ class MenuRow(object):
         li.setArt({'icon':str(self.img)})
         li.setArt({'thumb':str(self.img)})
 
-        if self.is_watched:
-            info["playcount"] = 10
+        if self.is_watched is not None:
+            info['playcount'] = int(bool(self.is_watched))
 
         if self.meta and isinstance(self.meta, dict):
             info.update(self.meta)
 
-        li.setInfo(type=vtype, infoLabels=info)
+        if info.get('mediatype') == 'movie':
+            li.setArt({'poster': str(self.img)})
+            set_movie_info(li, info, self.ratings)
+        else:
+            li.setInfo(type=vtype, infoLabels=info)
 
         if self.context:
-            li.addContextMenuItems(self.context)
+            context = self.context
+            if parts.scope:
+                context = [(title, cmd[:-1] + ', ' + parts.scope + ')') for title, cmd in context]
+            li.addContextMenuItems(context)
 
         if not self.is_folder:
             li.setProperty('IsPlayable', 'true')
@@ -1089,88 +1213,148 @@ def _movie_runtime_seconds(value):
     if isinstance(value, bool) or value is None:
         return 0
     if isinstance(value, (int, float)):
-        if str(value).strip().isdigit():
-            return int(value)
-        raise ValueError
+        return int(value) if 0 < value < 2 ** 31 else 0
     if not isinstance(value, str):
         return 0
 
     runtime = value.strip().lower()
-    if not runtime:
+    if not runtime or len(runtime) > 64:
         return 0
-    if runtime.isdigit():
-        return int(runtime)
+    if runtime.isdecimal():
+        return _movie_runtime_seconds(int(runtime))
 
     hours = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:ч(?:ас(?:а|ов)?)?\.?|h(?:ours?)?)', runtime)
     minutes = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:м(?:ин(?:ут(?:а|ы)?)?)?\.?|min(?:ute)?s?)', runtime)
     if hours or minutes:
         hour_value = float(hours.group(1).replace(',', '.')) if hours else 0
         minute_value = float(minutes.group(1).replace(',', '.')) if minutes else 0
-        return max(0, int(hour_value * 3600 + minute_value * 60))
+        return _movie_runtime_seconds(hour_value * 3600 + minute_value * 60)
 
     colon_parts = runtime.split(':')
-    if len(colon_parts) in (2, 3) and all(part.isdigit() for part in colon_parts):
+    if len(colon_parts) in (2, 3) and all(part.isdecimal() for part in colon_parts):
         values = [int(part) for part in colon_parts]
         if len(values) == 2:
             values.insert(0, 0)
         hours_value, minutes_value, seconds_value = values
-        return max(0, hours_value * 3600 + minutes_value * 60 + seconds_value)
+        return _movie_runtime_seconds(hours_value * 3600 + minutes_value * 60 + seconds_value)
 
     return 0
 
 
-def _movie_int(value):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _movie_rating(value):
-    try:
-        rating = float(value.replace(',', '.')) if isinstance(value, str) else float(value)
-        return rating if rating > 0 else 0
-    except (TypeError, ValueError):
-        return 0
+def set_movie_info(item, info, ratings):
+    """Use writable InfoTagVideo on Kodi 20+ and the Matrix ListItem API on 19."""
+    if hasattr(xbmc, 'Actor'):
+        tag = item.getVideoInfoTag()
+        setters = {
+            'mediatype': tag.setMediaType, 'title': tag.setTitle, 'originaltitle': tag.setOriginalTitle,
+            'plot': tag.setPlot, 'genre': tag.setGenres, 'country': tag.setCountries,
+            'year': tag.setYear, 'duration': tag.setDuration, 'set': tag.setSet,
+            'director': tag.setDirectors, 'writer': tag.setWriters, 'playcount': tag.setPlaycount
+        }
+        for key, setter in setters.items():
+            if key in info:
+                setter(info[key])
+        if info.get('cast'):
+            tag.setCast([xbmc.Actor(name) for name in info['cast']])
+        for index, (source, (value, votes)) in enumerate(ratings.items()):
+            tag.setRating(value, votes, source, index == 0)
+    else:
+        labels = dict(info)
+        actors = labels.pop('cast', [])
+        item.setInfo(type='video', infoLabels=labels)
+        if actors:
+            item.setCast([{'name': name} for name in actors])
+        for index, (source, (value, votes)) in enumerate(ratings.items()):
+            item.setRating(source, value, votes, index == 0)
 
 
 class SoapMovie(object):
-    def __init__(self, data):
+    def __init__(self, data, russian_titles=False):
         if not isinstance(data, dict):
             raise ValueError('movie is not an object')
         self.data = data
         self.mid = int(data['id'])
+        self.russian_titles = russian_titles
+
+    def static_fields(self):
+        # A description also carries a signed stream, resume point and user state.
+        # Copy only display values, including only names from nested crew objects.
+        fields = {}
+        for key in ('title', 'title_original', 'title_ru', 'description', 'description_ru'):
+            value = self.data.get(key)
+            if isinstance(value, str) and value.strip():
+                fields[key] = value.strip()
+        duration = _movie_runtime_seconds(self.data.get('runtime'))
+        if duration:
+            fields['runtime'] = duration
+        for key in ('genres', 'interests', 'countries', 'actors', 'directors', 'writers'):
+            names = _movie_names(self.data.get(key))
+            if names:
+                fields[key] = names
+        if catalog.year(self.data.get('year')):
+            fields['year'] = catalog.year(self.data['year'])
+        if catalog.franchise(self.data):
+            fields['franchise'] = catalog.franchise(self.data)
+        if self.poster() != icon:
+            fields['covers'] = {'big': self.poster()}
+        for source, (rating, votes) in self.ratings().items():
+            fields[source + '_rating'] = rating
+            if votes:
+                fields[source + '_votes'] = votes
+        return fields
+
+    def enrich(self, fields):
+        # Keep catalog titles, filter keys and current ratings consistent across pages.
+        for key, value in fields.items():
+            if not self.data.get(key) or key in ('description', 'description_ru', 'actors', 'directors', 'writers'):
+                self.data[key] = value
 
     def title(self):
-        return _movie_text(self.data.get('title_ru')) or _movie_text(self.data.get('title')) or str(self.mid)
+        order = ('title_ru', 'title', 'title_original') if self.russian_titles else ('title', 'title_original', 'title_ru')
+        for field in order:
+            value = self.data.get(field)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return str(self.mid)
+
+    def ratings(self):
+        values = {}
+        for source in ('imdb', 'kinopoisk', 'soap'):
+            rating = catalog.rating(self.data.get(source + '_rating'))
+            if rating:
+                votes = str(self.data.get(source + '_votes', ''))
+                values[source] = (rating, int(votes) if re.fullmatch('[0-9]{1,9}', votes) else 0)
+        return values
 
     def plot(self):
         return _movie_text(self.data.get('description_ru')) or _movie_text(self.data.get('description'))
 
     def poster(self):
         covers = self.data.get('covers') if isinstance(self.data.get('covers'), dict) else {}
-        return covers.get('big') or icon
+        return _movie_text(covers.get('big')) or _movie_text(covers.get('small')) or icon
 
     def metadata(self):
         title = self.title()
-        original = _movie_text(self.data.get('title'))
+        original = _movie_text(self.data.get('title_original')) or _movie_text(self.data.get('title'))
         metadata = {
             'mediatype': 'movie',
             'title': title,
             'plot': self.plot(),
-            'genre': _movie_text(self.data.get('interests') or self.data.get('genres')),
-            'country': _movie_text(self.data.get('countries'))
+            'genre': catalog.topics(self.data),
+            'country': _movie_names(self.data.get('countries'))
         }
+        watched = catalog.flag(self.data.get('watched'))
+        if watched is not None:
+            metadata['playcount'] = int(watched)
 
         optional = {
             'originaltitle': original if original != title else '',
-            'year': _movie_int(self.data.get('year')),
+            'year': catalog.year(self.data.get('year')),
             'duration': _movie_runtime_seconds(self.data.get('runtime')),
-            'rating': _movie_rating(self.data.get('imdb_rating')),
             'cast': _movie_names(self.data.get('actors')),
-            'director': _movie_text(self.data.get('directors')),
-            'writer': _movie_text(self.data.get('writers')),
-            'set': _movie_text(self.data.get('franchise'))
+            'director': _movie_names(self.data.get('directors')),
+            'writer': _movie_names(self.data.get('writers')),
+            'set': catalog.franchise(self.data)
         }
         metadata.update((key, value) for key, value in optional.items() if value not in (None, '', [], 0))
         return metadata
@@ -1179,7 +1363,7 @@ class SoapMovie(object):
         poster = self.poster()
         li = xbmcgui.ListItem(label=self.title())
         li.setArt({'icon': str(poster), 'thumb': str(poster), 'poster': str(poster)})
-        li.setInfo(type='video', infoLabels=self.metadata())
+        set_movie_info(li, self.metadata(), self.ratings())
         li.setProperty('IsPlayable', 'true')
         return li
 
@@ -1190,7 +1374,8 @@ class SoapMovie(object):
         watched_label = l.mark_as_unwatched if self.data.get('watched') else l.mark_as_watched
         return [
             (favorite_label, 'RunScript(plugin.video.soap4.me, {0}, {1})'.format(favorite_action, self.mid)),
-            (watched_label, 'RunScript(plugin.video.soap4.me, {0}, {1})'.format(watched_action, self.mid))
+            (watched_label, 'RunScript(plugin.video.soap4.me, {0}, {1})'.format(watched_action, self.mid)),
+            (l.movie_info, 'RunScript(plugin.video.soap4.me, movie_info, {0})'.format(self.mid))
         ]
 
     def menu(self):
@@ -1198,9 +1383,199 @@ class SoapMovie(object):
         return MenuRow(
             {'page': 'PlayMovie', 'mid': str(self.mid)}, title,
             self.plot(), img=self.poster(),
-            is_folder=False, is_watched=bool(self.data.get('watched')),
-            meta=self.metadata(), context=self.context()
+            is_folder=False, is_watched=catalog.flag(self.data.get('watched')),
+            meta=self.metadata(), context=self.context(), ratings=self.ratings()
         )
+
+
+class ProfileError(SoapException):
+    pass
+
+
+def profile_id(value):
+    text = str(value).strip()
+    if not re.fullmatch(r'[0-9]{1,18}', text) or int(text) == 0:
+        raise ProfileError('Invalid profile identifier')
+    return str(int(text))
+
+
+def parse_family(data):
+    if (not isinstance(data, dict) or not isinstance(data.get('family'), list)
+            or 'selected' not in data or data.get('ok') in (0, '0')):
+        raise ProfileError('Invalid profile list')
+    names = {}
+    for item in data['family']:
+        if not isinstance(item, dict) or not isinstance(item.get('name'), str):
+            continue
+        name = item['name'].strip()[:60]
+        if name:
+            with suppress(ProfileError):
+                names.setdefault(profile_id(item.get('fid')), name)
+    if data['family'] and not names:
+        raise ProfileError('Unrecognized profile list')
+    selected = data['selected']
+    if selected is None:
+        return names, '0'
+    if not isinstance(selected, dict):
+        raise ProfileError('Invalid selected profile')
+    fid = profile_id(selected.get('fid'))
+    if fid not in names:
+        raise ProfileError('Unknown selected profile')
+    return names, fid
+
+
+class Family:
+    """Bind one Kodi invocation to a confirmed account session and profile."""
+    URL = '/family/'
+    TTL = 600
+
+    def __init__(self, client):
+        self.client = client
+        self.account = client.account
+        self.state = None
+        self.just_checked = False
+
+    def _session(self):
+        session = self.account.get('session')
+        if (not isinstance(session, dict) or not self.client.token
+                or self.client.token != session.get('token')
+                or self.client.generation != session.get('generation', '')
+                or self.client.login != __addon__.getSetting('username')):
+            raise ProfileError('Session changed')
+        return self.client.generation or hashlib.sha256(self.client.token.encode()).hexdigest()
+
+    def check_scope(self):
+        state = self.account.get('family')
+        pending = self.account.get('family_pending')
+        if (not isinstance(state, dict) or (pending and not (pending == 'check' and self.client.offline))
+                or (state.get('ordinary') and __addon__.getSetting('family_profiles') == 'true')
+                or state.get('session') != self._session() or state.get('scope') != self.state['scope']):
+            raise ProfileError('Profile changed')
+        return state
+
+    def _pending(self, reason='unknown'):
+        # Only 'check' allows cached reads. Older True markers may be lost switches.
+        self.account.set('family_pending', reason)
+        if self.account.get('family_pending') != reason:
+            raise ProfileError('Cannot protect profile change')
+
+    def _fetch(self, previous, expected=None):
+        if previous.get('supported') and not self.account.get('family_pending'):
+            self._pending('check')
+        try:
+            data = self.client._request(self.URL)
+        except TemporaryError:
+            raise
+        except SoapException as err:
+            if (err.code not in (404, 405) or previous.get('supported') or expected is not None
+                    or self.account.get('family_pending')):
+                raise ProfileError('Profile check failed') from None
+            names, fid, supported = {}, '0', False
+        else:
+            names, fid = parse_family(data)
+            supported = True
+        if expected is not None and fid != expected:
+            self._pending()
+            raise ProfileError('Profile not confirmed')
+        return self._store(previous, names, fid, supported)
+
+    def _store(self, previous, names, fid, supported, ordinary=False):
+        session = self._session()
+        same = (previous.get('session') == session and previous.get('fid') == fid
+                and previous.get('supported') == supported and previous.get('ordinary', False) == ordinary)
+        state = dict(names=names, fid=fid, supported=supported, ordinary=ordinary, checked=time.time(),
+                     session=session, scope=previous['scope'] if same else uuid.uuid4().hex)
+        self.account.set('family', state)
+        if self.account.get('family') != state:
+            raise ProfileError('Profile state not saved')
+        self.account.rm('family_pending')
+        return state
+
+    def _expired(self, state):
+        return state['supported'] and not 0 <= time.time() - state['checked'] < self.TTL
+
+    def bind(self, refresh=False):
+        with self.account.lock():
+            session = self._session()
+            state = self.account.get('family')
+            if (not isinstance(state, dict) or not isinstance(state.get('names'), dict)
+                    or not isinstance(state.get('checked'), (float, int))
+                    or not isinstance(state.get('supported'), bool)
+                    or not isinstance(state.get('scope'), str) or not re.fullmatch(r'[0-9a-f]{32}', state['scope'])
+                    or not isinstance(state.get('fid'), str) or not re.fullmatch(r'[0-9]{1,18}', state['fid'])
+                    or state['fid'] not in ('0', *state['names'])):
+                state = {}
+            pending = self.account.get('family_pending')
+            same_session = state.get('session') == session
+            # Opt out of discovery only. Never bypass known profiles or a pending switch.
+            if __addon__.getSetting('family_profiles') != 'true' and not state.get('names') and not pending:
+                if refresh:
+                    raise ProfileError('Family profiles disabled')
+                if not same_session or not state.get('ordinary'):
+                    state = self._store(state, {}, '0', False, ordinary=True)
+            elif refresh or not same_session or pending or state.get('ordinary') or self._expired(state):
+                try:
+                    state = self._fetch(state)
+                    self.just_checked = True
+                except TemporaryError:
+                    if (refresh or not same_session or not state.get('supported')
+                            or (pending and pending != 'check')):
+                        raise ProfileError('Profile check unavailable') from None
+                    # Preserve the last confirmation and its timestamp for local reads only.
+                    self.client.offline = True
+            self._activate(state)
+
+    def _activate(self, state):
+        self.state = state
+        fid = state['fid']
+        if not state['supported']:
+            fid = 'ordinary' if state.get('ordinary') else 'unsupported'
+        self.client.cache = SoapCache(self.client.login, fid)
+        self.client.family = self
+
+    def request(self, url, params):
+        # Serialize the check and operation with profile switches in other Kodi instances.
+        if self.client.offline:
+            raise TemporaryError()
+        with self.account.lock():
+            state = self.check_scope()
+            # A fresh bind already checked the first read. Always verify family writes.
+            if self._expired(state) or (state['names'] and (params is not None or not self.just_checked)):
+                self._fetch(state, expected=state['fid'])
+            self.just_checked = False
+            return self.client._request(url, params)
+
+    def switch(self, fid):
+        if self.client.offline:
+            raise ProfileError('Profile check unavailable')
+        if fid == self.state['fid']:
+            return
+        if fid != '0' and fid not in self.state['names']:
+            raise ProfileError('Unknown profile')
+        with self.account.lock():
+            self.check_scope()
+            if xbmc.Player().isPlaying():
+                raise ProfileError('Playback active')
+            self._pending()
+            path = '/family/unset' if fid == '0' else '/family/set/{}/'.format(fid)
+            data = self.client._request(path, {} if fid == '0' else {'fid': fid})
+            if not isinstance(data, dict) or data.get('ok') not in (1, '1'):
+                raise ProfileError('Profile change rejected')
+            self._activate(self._fetch(self.state, expected=fid))
+            self.just_checked = True
+
+    def choose(self):
+        if xbmc.Player().isPlaying():
+            message_error(l.profile_playing)
+            return
+        names = {'0': l.no_profile, **self.state['names']}
+        ids = list(names)
+        index = xbmcgui.Dialog().select(l.choose_profile, list(names.values()),
+                                        preselect=ids.index(self.state['fid']))
+        if index >= 0 and ids[index] != self.state['fid']:
+            self.switch(ids[index])
+            return True
+        return False
 
 
 class SoapApi(object):
@@ -1254,7 +1629,9 @@ class SoapApi(object):
         self.auth = SoapAuth(self.client)
         self.config = SoapConfig()
         self._forbidden_saves = set()
-        self.auth.auth(credentials)
+        self.family = Family(self.client)
+        with self.client.account.lock():
+            self.auth.auth(credentials)
 
     @property
     def is_auth(self):
@@ -1263,7 +1640,7 @@ class SoapApi(object):
     def main(self):
         self.auth.message_till_days()
 
-        return [
+        rows = [
             MenuRow({'page': 'My', 'param': 'my'}, l.my_shows, is_folder=True),
             MenuRow({'page': 'All', 'param': 'my'}, l.all_shows, is_folder=True),
             MenuRow({'page': 'Continue', 'param': 'my'}, l.unfinished, is_folder=True),
@@ -1271,16 +1648,21 @@ class SoapApi(object):
             MenuRow({'page': 'Movies'}, l.movies, is_folder=True),
         ]
 
+        state = self.family.state
+        if state and state['supported']:
+            active = state['names'].get(state['fid'], l.no_profile)
+            rows.append(MenuRow({'page': 'Family'}, l.current_profile.format(active), is_folder=True))
+        return rows
+
     def movies_menu(self):
-        return [
-            MenuRow({'page': 'MovieList', 'param': 'latest'}, l.latest_movies, is_folder=True),
-            MenuRow({'page': 'MovieList', 'param': 'popular'}, l.popular_movies, is_folder=True),
-            MenuRow({'page': 'MovieList', 'param': 'favorite'}, l.favorite_movies, is_folder=True),
-            MenuRow({'page': 'MovieList', 'param': 'all'}, l.all_movies, is_folder=True)
-        ]
+        return [MenuRow({'page': 'MovieList', 'param': kind, 'options': '{}'}, title, is_folder=True)
+                for kind, title in [('latest', l.latest_movies), ('popular', l.popular_movies),
+                                    ('favorite', l.favorite_movies), ('all', l.all_movies)]]
 
     MOVIE_TTL = 3600
     MOVIE_STALE_TTL = 86400
+    DETAIL_TTL = 86400
+    DETAIL_LIMIT = 100
     PAGE_SIZE = 100
 
     def _movie_changes(self):
@@ -1293,43 +1675,73 @@ class SoapApi(object):
                 if isinstance(change, list) and len(change) == 2
                 and isinstance(change[0], (float, int)) and change[0] >= cutoff}
 
-    def get_movies(self, kind, offset=0):
+    def _movie_details(self):
+        # One small profile-local file per listing, not a file lookup per movie.
+        saved = self.client.cache.get('movie_details')
+        if not isinstance(saved, dict):
+            return {}
+        now = time.time()
+        return {key: entry for key, entry in saved.items()
+                if isinstance(entry, dict) and isinstance(entry.get('data'), dict)
+                and isinstance(entry.get('at'), (float, int)) and 0 <= now - entry['at'] < self.DETAIL_TTL}
+
+    def _movies(self, kind):
         url = self.POPULAR_MOVIES_URL if kind == 'popular' else self.MOVIES_URL
         try:
-            catalog = self.client.catalog(url, self.MOVIE_TTL, self.MOVIE_STALE_TTL)
+            snapshot = self.client.catalog(url, self.MOVIE_TTL, self.MOVIE_STALE_TTL)
         except SoapException:
             message_error(l.movie_catalog_error)
             return []
 
         changes = self._movie_changes()
+        details = self._movie_details()
         movies = []
-        for row in catalog['data']:
+        for row in snapshot['data']:
             try:
-                movie = SoapMovie(row)
+                movie = SoapMovie(row, self.config.russian_titles)
             except (ValueError, KeyError, TypeError, OverflowError):
                 xbmc.log('Soap4.me skipped malformed movie', xbmc.LOGWARNING)
                 continue
+            detail = details.get(str(movie.mid))
+            if detail:
+                movie.enrich(detail['data'])
             for field in ('liked', 'watched'):
                 change = changes.get('{}_{}'.format(movie.mid, field))
-                if change and change[0] >= catalog['at']:
+                if change and change[0] >= snapshot['at']:
                     row[field] = change[1]
-                elif row.get(field) == '0':
-                    row[field] = False
+                else:
+                    row[field] = catalog.flag(row.get(field))
             if kind != 'favorite' or row.get('liked'):
                 movies.append(movie)
 
-        if kind == 'latest':
-            movies.sort(key=lambda movie: movie.mid, reverse=True)
-        elif kind == 'all':
-            movies.sort(key=lambda movie: movie.title().casefold())
+        return movies
 
+    def get_movies(self, kind, offset=0, options=None):
+        movies = catalog.select(self._movies(kind), kind, options or {})
         offset = max(0, offset)
         end = offset + self.PAGE_SIZE
-        rows = [movie.menu() for movie in movies[offset:end]]
+        rows = []
+        state = {}
+        if options is not None:
+            state['options'] = catalog.encode(options)
+            label = l.movie_options if movies else l.no_movies + ' · ' + l.movie_options
+            if options:
+                label += ' · ' + catalog.summary(options)
+            rows.append(MenuRow(dict(state, page='MovieOptions', param=kind), label, is_folder=True))
+        rows.extend(movie.menu() for movie in movies[offset:end])
         if end < len(movies):
-            rows.append(MenuRow({'page': 'MovieList', 'param': kind, 'offset': str(end)},
+            rows.append(MenuRow(dict(state, page='MovieList', param=kind, offset=str(end)),
                                 l.next_page, is_folder=True))
         return rows
+
+    def edit_movies(self, parts):
+        current = catalog.decode(parts.options)
+        options = catalog.edit(self._movies(parts.param), current)
+        # Keep the editor out of the Back stack and store the selection in the directory URL.
+        xbmcplugin.endOfDirectory(h, succeeded=False)
+        if current != options:
+            url = parts.uri({'page': 'MovieList', 'offset': '0', 'options': catalog.encode(options)})
+            xbmc.executebuiltin('Container.Update({},replace)'.format(url))
 
     def movie_action(self, mid, action):
         urls = {
@@ -1369,19 +1781,74 @@ class SoapApi(object):
     def save_movie_position(self, mid, position):
         return self._save_position(self.MOVIE_SAVE_POSITION_URL.format(mid=mid), {'time': int(position)})
 
-    def play_movie(self, mid):
-        try:
+    def _movie_detail(self, mid, playback=False):
+        details = self._movie_details()
+        key = str(mid)
+        fields = details.get(key, {}).get('data', {})
+        data = {}
+        if playback or not fields:
             data = self.client.request(self.MOVIE_DESCRIPTION_URL.format(mid=mid))
-            if (not isinstance(data, dict) or data.get('ok') == 0
-                    or not isinstance(data.get('stream_url'), str) or not data['stream_url']):
+            if (not isinstance(data, dict) or data.get('ok') in (0, '0')
+                    or str(data.get('id', mid)) != key):
+                raise SoapException('Invalid description')
+            fresh = SoapMovie(dict(data, id=mid)).static_fields()
+            if fresh:
+                fields.update(fresh)
+                details.pop(key, None)
+                details[key] = {'at': time.time(), 'data': fields}
+                if len(details) > self.DETAIL_LIMIT:
+                    del details[next(iter(details))]
+                self.client.cache.set('movie_details', details)
+            elif not playback:
+                raise SoapException('Empty description')
+
+        # Preserve list-only fields when the description is sparse. Never fetch a list here.
+        card = {}
+        for url in (self.MOVIES_URL, self.POPULAR_MOVIES_URL):
+            snapshot = self.client.cache.get(url)
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get('data'), list):
+                continue
+            card = next((row for row in snapshot['data'] if isinstance(row, dict)
+                         and str(row.get('id')) == key), {})
+            if card:
+                break
+        if card:
+            change = self._movie_changes().get('watched_' + key)
+            if change and isinstance(snapshot.get('at'), (float, int)) and change[0] >= snapshot['at']:
+                card['watched'] = change[1]
+        if 'watched' in data:
+            card['watched'] = data['watched']
+        movie = SoapMovie(dict(card, id=mid), self.config.russian_titles)
+        movie.enrich(fields)
+        return movie, data
+
+    def show_movie_info(self, mid):
+        try:
+            movie, _ = self._movie_detail(mid)
+            state = self.family.check_scope()
+            item = movie.playback_item()
+            item.setPath('plugin://plugin.video.soap4.me/?page=PlayMovie&mid={}&scope={}'.format(mid, state['scope']))
+            if not xbmcgui.Dialog().info(item):
+                message_error(l.movie_info_error)
+        except ProfileError:
+            raise
+        except (SoapException, RuntimeError):
+            message_error(l.movie_info_error)
+
+    def play_movie(self, mid):
+        started = time.monotonic()
+        try:
+            movie, data = self._movie_detail(mid, playback=True)
+            if not isinstance(data.get('stream_url'), str) or not data['stream_url']:
                 raise SoapException('stream_url is missing')
             try:
                 start_from = float(data.get('start_from') or 0)
                 start_from = max(0, start_from)
             except (TypeError, ValueError):
                 start_from = 0
-            movie = SoapMovie(dict(data, id=mid))
             li = movie.playback_item()
+            configure_movie_stream(li, data['stream_url'], self.config.movie_limit)
+            xbmc.log('Soap4.me movie prepared {} ms'.format(int((time.monotonic() - started) * 1000)), xbmc.LOGDEBUG)
             SoapVideo('movie_{0}'.format(mid), data['stream_url'], start_from, li,
                       lambda: data.get('watched') in (1, '1') or self.movie_action(mid, 'watch'),
                       lambda pos: self.save_movie_position(mid, pos), self.client.cache, movie=True).play()
@@ -1535,6 +2002,17 @@ class SoapApi(object):
             self.client.cache.rm(self.LISTS_URL[key])
         return True
 
+    def prepare_profile(self, parts, scope):
+        choosing = parts is not None and parts.page == 'Family'
+        self.family.bind(refresh=choosing)
+        state = self.family.state
+        if scope and scope != state['scope']:
+            raise ProfileError('Stale listing')
+        if not scope and state['names'] and (parts is None or parts.page in ('Play', 'PlayMovie')):
+            raise ProfileError('Missing playback profile')
+        if parts is not None:
+            parts.scope = state['scope']
+
     def process(self, parts):
         if parts.page == 'Main' or parts.page is None:
             return self.main()
@@ -1560,7 +2038,10 @@ class SoapApi(object):
         elif parts.page == 'Movies':
             return self.movies_menu()
         elif parts.page == 'MovieList':
-            return self.get_movies(parts.param, int(parts.offset or 0))
+            options = catalog.decode(parts.options) if parts.options is not None else None
+            return self.get_movies(parts.param, int(parts.offset or 0), options)
+        elif parts.page == 'MovieOptions':
+            return self.edit_movies(parts)
         elif parts.page == 'PlayMovie':
             self.play_movie(to_int(parts.mid))
             return None
@@ -1617,11 +2098,11 @@ def kodi_draw_list(parts, rows):
         xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_VIDEO_RATING)
         xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_VIDEO_YEAR)
         xbmcplugin.addSortMethod(h, xbmcplugin.SORT_METHOD_DATE)
-    xbmcplugin.setContent(h, 'files')
+    xbmcplugin.setContent(h, 'movies' if parts.page == 'MovieList' else 'files')
     xbmcplugin.endOfDirectory(h, cacheToDisc=False)
 
 class KodiUrl(object):
-    __slots__ = ('page', 'param', 'sid', 'season', 'epnum', 'eid', 'mid', 'offset')
+    __slots__ = ('page', 'param', 'sid', 'season', 'epnum', 'eid', 'mid', 'offset', 'options', 'scope')
 
     def __init__(self, params):
         for key in self.__slots__:
@@ -1629,17 +2110,7 @@ class KodiUrl(object):
 
     @classmethod
     def init(cls):
-        url_params = sys.argv[2][1:]
-
-        parts = url_params.split('&')
-        parts = [_f for _f in parts if _f]
-        params = [x.split('=', 1) for x in parts]
-        result = dict()
-
-        for k, v in params:
-            result[urllib.parse.unquote(k)] = urllib.parse.unquote(v)
-
-        return KodiUrl(result)
+        return cls(dict(urllib.parse.parse_qsl(sys.argv[2][1:], keep_blank_values=True)))
 
     def uri(self, link):
         params = dict([
@@ -1692,8 +2163,11 @@ def run_action(api, action, param):
 def addon_main():
     action = sys.argv[1]
     if action == 'clearcache':
-        clean_cache()
-        message_ok(l.done)
+        try:
+            clean_cache()
+            message_ok(l.done)
+        except (SoapException, OSError):
+            message_error(l.error)
         return
 
     parts = None if action in ACTIONS else KodiUrl.init()
@@ -1701,21 +2175,34 @@ def addon_main():
         api = SoapApi()
         if not api.is_auth:
             message_error(l.error_auth)
-        elif parts is None:
+        else:
+            scope = parts.scope if parts is not None else (sys.argv[3] if len(sys.argv) > 3 else None)
+            api.prepare_profile(parts, scope)
+        if api.is_auth and parts is None:
+            if action == 'movie_info':
+                api.show_movie_info(int(sys.argv[2]))
+                return
             if run_action(api, action, sys.argv[2]):
                 xbmc.executebuiltin('Container.Refresh')
                 message_ok(l.done)
             else:
                 message_error(l.error)
             return
-        else:
+        elif api.is_auth and parts.page == 'Family':
+            changed = api.family.choose()
+            xbmcplugin.endOfDirectory(h, succeeded=False)
+            if changed:
+                xbmc.executebuiltin('Container.Refresh')
+            return
+        elif api.is_auth:
             rows = api.process(parts)
             if rows is not None:
+                api.family.check_scope()
                 kodi_draw_list(parts, rows)
             return
     except (SoapException, OSError, ValueError) as err:
         xbmc.log('Soap4.me operation failed: ' + type(err).__name__, xbmc.LOGERROR)
-        message_error(l.error)
+        message_error(l.profile_error if isinstance(err, ProfileError) else l.error)
 
     if parts is not None:
         if parts.page in ('Play', 'PlayMovie'):
